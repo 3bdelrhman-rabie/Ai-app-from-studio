@@ -211,6 +211,7 @@ fun BrowserScreen(
                         onAddAccountTab = viewModel::openAddAccountDialog
                     )
                 }
+                }
             }
         },
         bottomBar = {
@@ -1391,4 +1392,4 @@ private fun OAuthPopupDialog(
         }
     }
 }
-}
+
