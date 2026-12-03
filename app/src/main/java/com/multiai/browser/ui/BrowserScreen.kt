@@ -211,7 +211,7 @@ fun BrowserScreen(
                         onAddAccountTab = viewModel::openAddAccountDialog
                     )
                 }
-                }
+
             }
         },
         bottomBar = {
@@ -362,6 +362,7 @@ fun BrowserScreen(
                 )
             }
         }
+    }
     }
 
     if (uiState.showAddAccountDialog) {
