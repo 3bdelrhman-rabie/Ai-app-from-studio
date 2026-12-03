@@ -1,0 +1,206 @@
+{
+  "version": 6,
+  "profiles": [
+    {
+      "providerId": "chatgpt",
+      "displayName": "ChatGPT",
+      "hostPatterns": ["chatgpt.com", "chat.openai.com"],
+      "messageTurnSelector": "article[data-testid^='conversation-turn-'], [data-turn-key], [data-message-author-role], [data-turn], [data-chatgpt-search-message-ids]",
+      "userMessageSelector": "article[data-testid^='conversation-turn-'] .whitespace-pre-wrap, [data-message-author-role='user'], [data-turn='user'], .bg-user-message",
+      "assistantMessageSelector": "article[data-testid^='conversation-turn-'] .markdown, [data-message-author-role='assistant'], [data-turn='assistant']",
+      "codeBlockSelector": "pre code, pre",
+      "stripSelectors": [
+        "button",
+        ".sr-only",
+        "[aria-hidden='true']",
+        "[data-testid='copy-turn-action-button']",
+        "[data-testid='copy-code-button']",
+        "[data-testid='good-response-turn-action-button']",
+        "[data-testid='bad-response-turn-action-button']",
+        "[data-testid='voice-play-turn-action-button']",
+        "[role='separator']",
+        ".code-header-actions",
+        "footer",
+        "[role='contentinfo']"
+      ],
+      "inputSelectors": [
+        "#prompt-textarea",
+        "div.ProseMirror[contenteditable='true']",
+        "textarea[data-id]",
+        "textarea[name='prompt-textarea']",
+        "textarea",
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']"
+      ],
+      "fileInputSelector": "input[type='file']",
+      "quotaTriggers": {
+        "textPatterns": [
+          "You've reached your limit",
+          "You've reached the current usage cap",
+          "Message cap reached",
+          "Too many requests",
+          "quota exceeded",
+          "limit reached"
+        ],
+        "bannerSelectors": [
+          "[role='alert']",
+          "[data-testid='rate-limit-banner']",
+          "[data-role='quota-banner']",
+          "button[data-testid='send-button'][disabled][aria-label*='limit' i]"
+        ],
+        "cooldownMs": 30000,
+        "debounceMs": 450,
+        "longChatThresholdChars": 25000
+      }
+    },
+    {
+      "providerId": "claude",
+      "displayName": "Claude",
+      "hostPatterns": ["claude.ai"],
+      "messageTurnSelector": "[data-testid='user-message'], .font-claude-message, .font-claude-response",
+      "userMessageSelector": "[data-testid='user-message']",
+      "assistantMessageSelector": ".font-claude-message, .font-claude-response",
+      "codeBlockSelector": "pre code, pre",
+      "stripSelectors": [
+        "button",
+        "[aria-label='Copy']",
+        ".code-block-header",
+        "[data-testid='message-actions']",
+        "[data-testid='action-bar']",
+        "footer",
+        "[role='contentinfo']"
+      ],
+      "inputSelectors": [
+        "div.ProseMirror[contenteditable='true']",
+        "[data-testid='chat-input'] div[contenteditable='true']",
+        "[data-testid='chat-input'] [contenteditable]",
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']",
+        "textarea"
+      ],
+      "fileInputSelector": "input[type='file']",
+      "quotaTriggers": {
+        "textPatterns": [
+          "You've reached your limit",
+          "Message cap reached",
+          "Your message limit",
+          "Too many requests",
+          "quota exceeded",
+          "limit reached"
+        ],
+        "bannerSelectors": [
+          "[role='alert']",
+          "[data-testid='rate-limit-banner']",
+          "[data-role='quota-banner']",
+          "[data-testid='usage-limit-banner']"
+        ],
+        "cooldownMs": 30000,
+        "debounceMs": 450,
+        "longChatThresholdChars": 25000
+      }
+    },
+    {
+      "providerId": "gemini",
+      "displayName": "Gemini",
+      "hostPatterns": ["gemini.google.com", "aistudio.google.com"],
+      "messageTurnSelector": "user-query, model-response",
+      "userMessageSelector": "user-query, .user-query-container",
+      "assistantMessageSelector": "model-response, .model-response-container",
+      "codeBlockSelector": "code-block pre code, pre code, pre",
+      "stripSelectors": [
+        "button",
+        ".code-block-decoration",
+        "mat-icon",
+        "message-actions",
+        "model-thoughts",
+        ".response-container-footer",
+        ".cdk-visually-hidden",
+        ".visually-hidden",
+        "[class*='visually-hidden']",
+        ".query-label",
+        "footer",
+        "[role='contentinfo']"
+      ],
+      "inputSelectors": [
+        "rich-textarea div.ql-editor[contenteditable='true']",
+        "rich-textarea div[contenteditable='true']",
+        "div.ql-editor[contenteditable='true']",
+        "div[contenteditable='true'][role='textbox']",
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']",
+        "textarea"
+      ],
+      "fileInputSelector": "input[type='file']",
+      "quotaTriggers": {
+        "textPatterns": [
+          "You've reached your limit",
+          "Message cap reached",
+          "Too many requests",
+          "quota exceeded",
+          "limit reached"
+        ],
+        "bannerSelectors": [
+          "[role='alert']",
+          "[data-role='quota-banner']",
+          ".rate-limit-banner",
+          "button.send-button[disabled][aria-label*='limit' i]"
+        ],
+        "cooldownMs": 30000,
+        "debounceMs": 450,
+        "longChatThresholdChars": 25000
+      }
+    },
+    {
+      "providerId": "deepseek",
+      "displayName": "DeepSeek",
+      "hostPatterns": ["chat.deepseek.com", "deepseek.com"],
+      "messageTurnSelector": ".fbb737a4, .ds-markdown, .ds-message--user, .ds-message--assistant",
+      "userMessageSelector": ".fbb737a4, .ds-message--user",
+      "assistantMessageSelector": ".ds-markdown, .ds-message--assistant",
+      "codeBlockSelector": ".md-code-block pre, pre code, pre",
+      "stripSelectors": [
+        "button",
+        ".md-code-block-banner-wrap",
+        ".md-code-block-footer",
+        ".ds-think-content",
+        ".ds-thinking",
+        ".ds-think-header",
+        "[class*='think-content']",
+        ".ds-search-result",
+        ".ds-search-content",
+        ".ds-markdown-cite",
+        "[data-testid='message-actions']",
+        "footer",
+        "[role='contentinfo']"
+      ],
+      "inputSelectors": [
+        "textarea#chat-input",
+        "textarea[placeholder]",
+        "textarea",
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']"
+      ],
+      "fileInputSelector": "input[type='file']",
+      "quotaTriggers": {
+        "textPatterns": [
+          "You've reached your limit",
+          "Message cap reached",
+          "Too many requests",
+          "quota exceeded",
+          "limit reached",
+          "Server is busy"
+        ],
+        "bannerSelectors": [
+          "[role='alert']",
+          "[data-role='quota-banner']",
+          ".ds-toast",
+          ".ds-rate-limit-banner"
+        ],
+        "cooldownMs": 30000,
+        "debounceMs": 450,
+        "longChatThresholdChars": 25000
+      }
+    }
+  ]
+}
+
