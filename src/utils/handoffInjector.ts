@@ -514,8 +514,49 @@ export interface MarkdownFileAttachResult {
   pasteHandled?: boolean;
   inputMatched: boolean;
   matchedInputCount?: number;
+  hasCompatibleFileInput?: boolean;
   dropped?: boolean;
   reason?: string;
+}
+
+export interface CompatibleFileInputCheckResult {
+  hasCompatibleFileInput: boolean;
+  compatibleCount: number;
+  totalCount: number;
+}
+
+export function hasCompatibleFileInputInDom(params: {
+  container: Element | null;
+  profile: ScraperProfile;
+}): CompatibleFileInputCheckResult {
+  const { container, profile } = params;
+  if (!container) {
+    return { hasCompatibleFileInput: false, compatibleCount: 0, totalCount: 0 };
+  }
+  const seenInputs: Element[] = [];
+  const fileSelectors = [profile.fileInputSelector ?? "input[type='file']", "input[type='file']"];
+  for (const sel of fileSelectors) {
+    if (!sel.trim()) continue;
+    for (const el of queryAllDeepSafe(container, sel)) {
+      if (!seenInputs.includes(el)) {
+        seenInputs.push(el);
+      }
+    }
+  }
+  let compatibleCount = 0;
+  let totalCount = 0;
+  for (const el of seenInputs) {
+    if ((el as HTMLInputElement).disabled) continue;
+    totalCount += 1;
+    if (isCompatibleFileInput(el)) {
+      compatibleCount += 1;
+    }
+  }
+  return {
+    hasCompatibleFileInput: compatibleCount > 0,
+    compatibleCount,
+    totalCount,
+  };
 }
 
 /**
@@ -539,6 +580,7 @@ export function attachMarkdownFileToDomContainer(params: {
       pasteHandled: false,
       inputMatched: false,
       matchedInputCount: 0,
+      hasCompatibleFileInput: false,
       dropped: false,
       reason: 'Target WebView container not mounted',
     };
@@ -727,6 +769,7 @@ export function attachMarkdownFileToDomContainer(params: {
     pasteHandled,
     inputMatched,
     matchedInputCount,
+    hasCompatibleFileInput: compatibleInputs.length > 0,
     dropped,
   };
 }

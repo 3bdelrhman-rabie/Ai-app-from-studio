@@ -95,9 +95,12 @@ import {
   DEFAULT_COMPRESSION_SETTINGS,
   HANDOFF_SECTION_HEADERS,
   QUICK_PROVIDER_PRESETS,
+  WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS,
+  WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
   ZERO_INFO_LOSS_SYSTEM_PROMPT,
   buildCombinedChainInput,
   buildHandoffFilename,
+  buildWebTabFileAttachmentPrompt,
   buildWebTabSummarizerPrompt,
   compressTranscriptWithSettings,
   estimateTokenCount,
@@ -120,6 +123,7 @@ import {
   attachMarkdownFileToDomContainer,
   buildRawFileProviderUri,
   buildTransferPrompt,
+  hasCompatibleFileInputInDom,
   injectPromptIntoDomContainer,
   isCompatibleFileInput,
   isFileChooserCompatibleWithMarkdown,
@@ -5138,7 +5142,7 @@ test('Web-Tab AI summarizer keeps background WebView active, polls 1000ms with 2
   });
   assert.equal(stillStreaming.shouldReturnNow, false);
 
-  const stableStreaming = evaluateWebTabResponseCompletion({
+  const stableWhileStillStreaming = evaluateWebTabResponseCompletion({
     initialTurnCount: 1,
     currentTurnCount: 2,
     latestAssistantText: sampleBrief,
@@ -5147,20 +5151,30 @@ test('Web-Tab AI summarizer keeps background WebView active, polls 1000ms with 2
     lastLengthChangedAtMs: stillStreaming.nextLastChangedAtMs,
     nowMs: 4_500,
   });
-  assert.equal(stableStreaming.shouldReturnNow, true);
-  assert.equal(stableStreaming.extractedReply, sampleBrief);
+  assert.equal(stableWhileStillStreaming.shouldReturnNow, false);
 
-  const doneNoStopBtn = evaluateWebTabResponseCompletion({
+  const firstStoppedPoll = evaluateWebTabResponseCompletion({
     initialTurnCount: 1,
     currentTurnCount: 2,
     latestAssistantText: sampleBrief,
     isStreaming: false,
     lastObservedLength: -1,
     lastLengthChangedAtMs: 5_000,
-    nowMs: 6_000,
+    nowMs: 5_000,
   });
-  assert.equal(doneNoStopBtn.shouldReturnNow, true);
-  assert.equal(doneNoStopBtn.extractedReply, sampleBrief);
+  assert.equal(firstStoppedPoll.shouldReturnNow, false);
+
+  const doneNoStopBtnAfter2500 = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: sampleBrief,
+    isStreaming: false,
+    lastObservedLength: firstStoppedPoll.nextLastLength,
+    lastLengthChangedAtMs: firstStoppedPoll.nextLastChangedAtMs,
+    nowMs: 7_500,
+  });
+  assert.equal(doneNoStopBtnAfter2500.shouldReturnNow, true);
+  assert.equal(doneNoStopBtnAfter2500.extractedReply, sampleBrief);
 
   const readApp = (relPath: string) =>
     fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
@@ -5227,26 +5241,26 @@ test('Universal Web-Tab AI summarizer fix: View.VISIBLE host attachment, post-lo
   assert.equal(echoedEval.shouldReturnNow, false);
   assert.equal(echoedEval.matchesSentPrompt, true);
 
-  // >100 chars reply succeeds even if baseline initialTurnCount was higher prior to nav reset
-  const reply105 =
-    '## 1. Core Objective & Current Goal\nKeep WebView View.VISIBLE & resumed cleanly across all four AI web providers.';
-  assert.ok(reply105.length > 100);
-  assert.equal(isEchoedSentPrompt(reply105, sentPrompt), false);
+  // >120 chars reply succeeds even if baseline initialTurnCount was higher prior to nav reset once settled 2.5s
+  const reply125 =
+    '## 1. Core Objective & Current Goal\nKeep WebView View.VISIBLE & resumed cleanly across all four AI web providers every run.';
+  assert.ok(reply125.length > 120);
+  assert.equal(isEchoedSentPrompt(reply125, sentPrompt), false);
 
   const recoveredAfterReset = evaluateWebTabResponseCompletion({
     initialTurnCount: 4,
     currentTurnCount: 1,
-    latestAssistantText: reply105,
+    latestAssistantText: reply125,
     isStreaming: false,
-    lastObservedLength: -1,
+    lastObservedLength: reply125.length,
     lastLengthChangedAtMs: 1_000,
-    nowMs: 2_000,
+    nowMs: 3_500,
     initialLastAssistantText: 'Stale reply from earlier thread',
     sentPromptText: sentPrompt,
   });
   assert.equal(recoveredAfterReset.shouldReturnNow, true);
   assert.equal(recoveredAfterReset.matchesSentPrompt, false);
-  assert.equal(recoveredAfterReset.extractedReply, reply105);
+  assert.equal(recoveredAfterReset.extractedReply, reply125);
 
   const boldNormalized = normalizeSectionHeadings(
     '**1. Core Objective & Current Goal**\nA\n**2. Locked Decisions**\nB\n**3. Exact Technical State**\nC\n**4. Unresolved Bugs**\nD\n**5. Immediate Next Action**\nE'
@@ -5283,10 +5297,10 @@ test('Universal Web-Tab AI summarizer fix: View.VISIBLE host attachment, post-lo
   assert.ok(vmKt.includes('isEchoedSentPrompt') === false);
   assert.ok(vmKt.includes('CompressionService.formatWebTabDiagnosticSummary'));
   assert.ok(vmKt.includes('initialLastAssistantText = initialLastAssistantText'));
-  assert.ok(vmKt.includes('sentPromptText = promptText'));
+  assert.ok(vmKt.includes('sentPromptText = effectivePromptText'));
   assert.ok(svcKt.includes('fun isEchoedSentPrompt('));
   assert.ok(svcKt.includes('fun formatWebTabDiagnosticSummary('));
-  assert.ok(svcKt.includes('minReplyChars: Int = 100'));
+  assert.ok(svcKt.includes('minReplyChars: Int = 120'));
   assert.ok(poolKt.includes('if (busySummarizingTabIds.contains(tabId))'));
   assert.ok(compTestKt.includes('webTabResponseCompletionRejectsEchoedPromptRecoversAfterNavigationResetAndFormatsDiagnostics'));
 
@@ -5338,9 +5352,9 @@ test('5,321-char summary quoting prompt text is not falsely rejected, extractFin
     currentTurnCount: 2,
     latestAssistantText: longSummary5321,
     isStreaming: false,
-    lastObservedLength: -1,
+    lastObservedLength: longSummary5321.length,
     lastLengthChangedAtMs: 1_000,
-    nowMs: 2_000,
+    nowMs: 3_500,
     initialLastAssistantText: 'Older assistant response',
     sentPromptText: sentPrompt,
   });
@@ -5596,9 +5610,9 @@ test('Deep audit: background activeSlotId protection, disabled Send guard, OAuth
     currentTurnCount: 1,
     latestAssistantText: freshReply,
     isStreaming: false,
-    lastObservedLength: -1,
+    lastObservedLength: freshReply.trim().length,
     lastLengthChangedAtMs: 1_000,
-    nowMs: 2_000,
+    nowMs: 3_500,
     initialLastAssistantText: staleReply,
     sentPromptText: 'Summarize this thread',
   });
@@ -5723,6 +5737,227 @@ test('Second-pass architectural audit: Settings overlay keeps WebView host mount
   assert.ok(screenKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
   assert.ok(barsKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
 });
+
+test('Web-Tab AI collects all post-prompt turns, requires >120 chars + 2.5s inactive streaming, and attaches long transcripts as handoff_source_transcript.md with inline fallback', async () => {
+  const filePrompt = buildWebTabFileAttachmentPrompt({
+    previousHandoffBrief: null,
+    chainId: 'chain_long',
+    hopNumber: 1,
+    targetBudgetChars: 18_000,
+  });
+  assert.ok(filePrompt.startsWith('Analyze the attached .md conversation transcript'));
+  assert.ok(filePrompt.includes(WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME));
+  assert.equal(
+    isEchoedSentPrompt(`- Attachment: ${WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME}\n\n${filePrompt}`, filePrompt),
+    true
+  );
+
+  // 1. Multi-turn post-prompt aggregation with trailing empty wrapper (initial 3 -> detected 4+)
+  const multiTurnTranscript = {
+    messages: [
+      { role: 'user', segments: [{ type: 'text', content: 'Old turn 1' }] },
+      { role: 'assistant', segments: [{ type: 'text', content: 'Old stale assistant reply' }] },
+      { role: 'user', segments: [{ type: 'text', content: `- Attachment: ${WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME}\n\n${filePrompt}` }] },
+      {
+        role: 'assistant',
+        segments: [
+          {
+            type: 'text',
+            content:
+              '## 1. Core Objective & Current Goal\nCollect all post-prompt turns cleanly.\n\n## 2. Locked Decisions & Constraints\nNever fail on trailing empty wrappers.',
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        segments: [
+          {
+            type: 'text',
+            content:
+              '## 3. Exact Technical State (Code, File Paths, Variables, APIs)\n`CompressionService.kt`, `HandoffInjector.kt`, `BrowserViewModel.kt`\n\n## 4. Unresolved Bugs / Edge Cases\nNone.\n\n## 5. Immediate Next Action\nShip APK.',
+          },
+        ],
+      },
+      { role: 'assistant', segments: [{ type: 'text', content: '   ' }] },
+    ],
+  };
+
+  const combined = extractFinalTurnFromTranscript(multiTurnTranscript, filePrompt, 3);
+  assert.ok(combined.includes('Collect all post-prompt turns cleanly.'));
+  assert.ok(combined.includes('Ship APK.'));
+  assert.equal(combined.includes('Old stale assistant reply'), false);
+  assert.ok(combined.length > 120);
+
+  // Also works when falling back purely on baselineTurnCount without exact prompt match
+  const baselineSliced = extractFinalTurnFromTranscript(
+    {
+      messages: [
+        { role: 'user', segments: [{ type: 'text', content: 'Earlier user' }] },
+        { role: 'assistant', segments: [{ type: 'text', content: 'Earlier reply' }] },
+        { role: 'user', segments: [{ type: 'text', content: 'Minimal ask' }] },
+        { role: 'assistant', segments: [{ type: 'text', content: combined }] },
+        { role: 'assistant', segments: [{ type: 'text', content: '' }] },
+      ],
+    },
+    'Unmatched prompt text',
+    3
+  );
+  assert.equal(baselineSliced, combined);
+
+  // 2. 120-char boundary check & 2.5s inactive-streaming window
+  const boundary120 = 'X'.repeat(120);
+  const at120 = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: boundary120,
+    isStreaming: false,
+    lastObservedLength: 120,
+    lastLengthChangedAtMs: 0,
+    nowMs: 5_000,
+  });
+  assert.equal(at120.shouldReturnNow, false);
+
+  const boundary121 = 'X'.repeat(121);
+  const at121Poll1 = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: boundary121,
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 1_000,
+    nowMs: 1_000,
+  });
+  assert.equal(at121Poll1.shouldReturnNow, false);
+
+  const at121Poll2 = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: boundary121,
+    isStreaming: false,
+    lastObservedLength: at121Poll1.nextLastLength,
+    lastLengthChangedAtMs: at121Poll1.nextLastChangedAtMs,
+    nowMs: 3_500,
+  });
+  assert.equal(at121Poll2.shouldReturnNow, true);
+  assert.equal(at121Poll2.extractedReply, boundary121);
+
+  // 3. Long transcripts > 6,000 chars request preferFileAttachment = true; short transcripts keep false
+  let capturedOptions: { preferFileAttachment: boolean; fileName: string; fileAttachmentPromptText: string } | undefined;
+  const longMarkdown = '## User\n' + 'Analyze Android WebView summarization pipeline. '.repeat(180);
+  assert.ok(longMarkdown.length > WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS);
+  await compressTranscriptWithSettings({
+    markdown: longMarkdown,
+    providerLabel: 'ChatGPT #1',
+    sourceUrl: 'https://chatgpt.com',
+    settings: {
+      ...DEFAULT_COMPRESSION_SETTINGS,
+      summarizationMode: 'web_tab',
+      summarizerTabId: 'claude-1',
+    },
+    webTabSummarize: async (_tabId, _promptText, options) => {
+      capturedOptions = options;
+      return combined;
+    },
+  });
+  assert.ok(capturedOptions);
+  assert.equal(capturedOptions.preferFileAttachment, true);
+  assert.equal(capturedOptions.fileName, 'handoff_source_transcript.md');
+  assert.ok(capturedOptions.fileAttachmentPromptText.startsWith('Analyze the attached .md conversation transcript'));
+
+  let shortOptions: { preferFileAttachment: boolean } | undefined;
+  await compressTranscriptWithSettings({
+    markdown: '## User\nShort question\n\n---\n\n## Assistant\nShort answer',
+    providerLabel: 'ChatGPT #1',
+    sourceUrl: 'https://chatgpt.com',
+    settings: {
+      ...DEFAULT_COMPRESSION_SETTINGS,
+      summarizationMode: 'web_tab',
+      summarizerTabId: 'claude-1',
+    },
+    webTabSummarize: async (_tabId, _promptText, options) => {
+      shortOptions = options;
+      return combined;
+    },
+  });
+  assert.equal(shortOptions?.preferFileAttachment, false);
+
+  // 4. Compatible file input detection distinguishes logged-in composer vs guest/image-only
+  const scraperCfg = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+  const chatgptProfile = resolveScraperProfile(scraperCfg, 'chatgpt');
+  const makeMockContainer = (acceptAttrs: string[]) =>
+    ({
+      querySelectorAll: (sel: string) =>
+        sel.includes('file')
+          ? acceptAttrs.map((acc) => ({
+              disabled: false,
+              getAttribute: (k: string) => (k === 'accept' ? acc : null),
+              accept: acc,
+            }))
+          : [],
+      querySelector: () => null,
+    }) as unknown as Element;
+
+  assert.equal(
+    hasCompatibleFileInputInDom({
+      container: makeMockContainer(['.md,text/markdown']),
+      profile: chatgptProfile,
+    }).hasCompatibleFileInput,
+    true
+  );
+  assert.equal(
+    hasCompatibleFileInputInDom({
+      container: makeMockContainer(['image/png,image/jpeg']),
+      profile: chatgptProfile,
+    }).hasCompatibleFileInput,
+    false
+  );
+  assert.equal(
+    hasCompatibleFileInputInDom({
+      container: makeMockContainer([]),
+      profile: chatgptProfile,
+    }).hasCompatibleFileInput,
+    false
+  );
+
+  // 5. Verify Kotlin implementation & CI guardrails remain intact
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const svcKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  const injKt = readApp('app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt');
+  const expKt = readApp('app/src/main/java/com/multiai/browser/data/export/TranscriptExporter.kt');
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+  const injTestKt = readApp('app/src/test/java/com/multiai/browser/HandoffInjectorTest.kt');
+
+  assert.ok(svcKt.includes('const val WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS = 6_000'));
+  assert.ok(svcKt.includes('const val WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME = "handoff_source_transcript.md"'));
+  assert.ok(svcKt.includes('fun buildWebTabFileAttachmentPrompt('));
+  assert.ok(svcKt.includes('baselineTurnCount: Int = 0'));
+  assert.ok(svcKt.includes('minReplyChars: Int = 120'));
+  assert.ok(svcKt.includes('val completed = !isStreaming && stableForMs >= stabilityWindowMs'));
+  assert.ok(injKt.includes('fun buildHasCompatibleFileInputScript('));
+  assert.ok(injKt.includes('fun parseHasCompatibleFileInputResult('));
+  assert.ok(injKt.includes('val hasCompatibleFileInput: Boolean = false'));
+  assert.ok(expKt.includes('fun writeTemporaryTranscriptFile('));
+  assert.ok(vmKt.includes('pendingSummarizerTempMdPath'));
+  assert.ok(vmKt.includes('baselineTurnCount = initialTotalCount'));
+  assert.ok(vmKt.includes('HandoffInjector.buildHasCompatibleFileInputScript(sumProfile)'));
+  assert.ok(vmKt.includes('transcriptExporter.writeTemporaryTranscriptFile('));
+  assert.ok(vmKt.includes('tempMdFile?.delete()'));
+  assert.equal(vmKt.includes('isEchoedSentPrompt'), false);
+  assert.ok(compTestKt.includes('multiTurnPostPromptAggregationAndFileAttachmentDelegationWorkCorrectly'));
+  assert.ok(injTestKt.includes('buildHasCompatibleFileInputScript'));
+
+  assert.ok(readApp('gradle/libs.versions.toml').includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.ok(readApp('gradle/wrapper/gradle-wrapper.properties').includes('gradle-8.9-bin.zip'));
+  assert.ok(readApp('app/build.gradle.kts').includes('isReturnDefaultValues = true'));
+  assert.ok(readApp('app/build.gradle.kts').includes('org.json:json:20240303'));
+  assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+});
+
 
 
 

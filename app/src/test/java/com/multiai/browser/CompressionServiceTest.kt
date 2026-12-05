@@ -354,7 +354,7 @@ class CompressionServiceTest {
         )
         assertFalse(tooShort.shouldReturnNow)
 
-        // While streaming, does not return until length stays identical for 2,500ms
+        // While streaming is still active, does not return even after 2,500ms of unchanged length
         val streamingGrowing = CompressionService.evaluateWebTabResponseCompletion(
             initialTurnCount = 1,
             currentTurnCount = 2,
@@ -377,7 +377,7 @@ class CompressionServiceTest {
         )
         assertFalse(streamingStableAt1500ms.shouldReturnNow)
 
-        val streamingStableAt2500ms = CompressionService.evaluateWebTabResponseCompletion(
+        val streamingStillActiveAt2500ms = CompressionService.evaluateWebTabResponseCompletion(
             initialTurnCount = 1,
             currentTurnCount = 2,
             latestAssistantText = sampleReply,
@@ -386,21 +386,31 @@ class CompressionServiceTest {
             lastLengthChangedAtMs = streamingStableAt1500ms.nextLastChangedAtMs,
             nowMs = 4_500L
         )
-        assertTrue(streamingStableAt2500ms.shouldReturnNow)
-        assertEquals(sampleReply, streamingStableAt2500ms.extractedReply)
+        assertFalse(streamingStillActiveAt2500ms.shouldReturnNow)
 
-        // Immediately returns when stop-streaming button is gone
-        val stopped = CompressionService.evaluateWebTabResponseCompletion(
+        // Immediately returns once streaming is inactive AND reply length stayed unchanged for 2,500ms
+        val stoppedFirstPoll = CompressionService.evaluateWebTabResponseCompletion(
             initialTurnCount = 1,
             currentTurnCount = 2,
             latestAssistantText = sampleReply,
             isStreaming = false,
             lastObservedLength = -1,
             lastLengthChangedAtMs = 5_000L,
-            nowMs = 6_000L
+            nowMs = 5_000L
         )
-        assertTrue(stopped.shouldReturnNow)
-        assertEquals(sampleReply, stopped.extractedReply)
+        assertFalse(stoppedFirstPoll.shouldReturnNow)
+
+        val stoppedAfterStability = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 2,
+            latestAssistantText = sampleReply,
+            isStreaming = false,
+            lastObservedLength = stoppedFirstPoll.nextLastLength,
+            lastLengthChangedAtMs = stoppedFirstPoll.nextLastChangedAtMs,
+            nowMs = 7_500L
+        )
+        assertTrue(stoppedAfterStability.shouldReturnNow)
+        assertEquals(sampleReply, stoppedAfterStability.extractedReply)
 
         // extractFinalTurnFromTranscript prefers last assistant turn over trailing user prompt
         val transcript = ExtractedTranscript(
@@ -469,15 +479,15 @@ class CompressionServiceTest {
         """.trimIndent()
 
         // If baseline was captured before navigation/DOM recycling (initialTurnCount = 3 > currentTurnCount = 1),
-        // valid reply (>100 chars, differing from sentPrompt) is still captured!
+        // valid reply (>120 chars, differing from sentPrompt) is captured once stable for 2.5s with streaming inactive!
         val recoveredAfterNav = CompressionService.evaluateWebTabResponseCompletion(
             initialTurnCount = 3,
             currentTurnCount = 1,
             latestAssistantText = reply,
             isStreaming = false,
-            lastObservedLength = -1,
+            lastObservedLength = reply.length,
             lastLengthChangedAtMs = 1_000L,
-            nowMs = 2_000L,
+            nowMs = 3_500L,
             initialLastAssistantText = "Previous stale reply",
             sentPromptText = sentPrompt
         )
@@ -565,9 +575,9 @@ class CompressionServiceTest {
             currentTurnCount = 2,
             latestAssistantText = quotedSummary,
             isStreaming = false,
-            lastObservedLength = -1,
+            lastObservedLength = quotedSummary.length,
             lastLengthChangedAtMs = 1_000L,
-            nowMs = 2_000L,
+            nowMs = 3_500L,
             initialLastAssistantText = "Earlier assistant message",
             sentPromptText = sentPrompt
         )
@@ -640,21 +650,104 @@ class CompressionServiceTest {
         )
         assertFalse(staleDropEval.shouldReturnNow)
 
-        // When turn count drops after navigation to a fresh chat AND reply text genuinely changed, return it
+        // When turn count drops after navigation to a fresh chat AND reply text genuinely changed & settled 2.5s, return it
         val freshAfterNavText = "B".repeat(140)
         val freshDropEval = CompressionService.evaluateWebTabResponseCompletion(
             initialTurnCount = 3,
             currentTurnCount = 1,
             latestAssistantText = freshAfterNavText,
             isStreaming = false,
-            lastObservedLength = -1,
+            lastObservedLength = freshAfterNavText.length,
             lastLengthChangedAtMs = 1_000L,
-            nowMs = 2_000L,
+            nowMs = 3_500L,
             initialLastAssistantText = staleReplyText,
             sentPromptText = sentPrompt
         )
         assertTrue(freshDropEval.shouldReturnNow)
         assertEquals(freshAfterNavText, freshDropEval.extractedReply)
+    }
+
+    @Test
+    fun multiTurnPostPromptAggregationAndFileAttachmentDelegationWorkCorrectly() = runBlocking {
+        val filePrompt = CompressionService.buildWebTabFileAttachmentPrompt(
+            previousHandoffBrief = null,
+            chainId = "chain_10",
+            hopNumber = 1,
+            targetBudgetChars = 18_000
+        )
+        assertTrue(filePrompt.startsWith("Analyze the attached .md conversation transcript"))
+        assertTrue(filePrompt.contains(CompressionService.WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME))
+        assertTrue(
+            CompressionService.isEchoedSentPrompt(
+                "- Attachment: handoff_source_transcript.md\n\n$filePrompt",
+                filePrompt
+            )
+        )
+
+        val multiTurnWithEmptyTrailing = ExtractedTranscript(
+            providerId = "chatgpt",
+            providerLabel = "ChatGPT #1",
+            sourceUrl = "https://chatgpt.com/c/multi",
+            pageTitle = "Multi-turn",
+            messages = listOf(
+                ExtractedMessage("user", listOf(TranscriptSegment("text", "", "Old prompt"))),
+                ExtractedMessage("assistant", listOf(TranscriptSegment("text", "", "Old answer"))),
+                ExtractedMessage("user", listOf(TranscriptSegment("text", "", "- Attachment: handoff_source_transcript.md\n\n$filePrompt"))),
+                ExtractedMessage("assistant", listOf(TranscriptSegment("text", "", "## 1. Core Objective & Current Goal\nPart 1 of summary.\n## 2. Locked Decisions & Constraints\nPart 2."))),
+                ExtractedMessage("assistant", listOf(TranscriptSegment("text", "", "## 3. Exact Technical State (Code, File Paths, Variables, APIs)\nCompressionService.kt\n## 4. Unresolved Bugs / Edge Cases\nNone.\n## 5. Immediate Next Action\nRun build."))),
+                ExtractedMessage("assistant", listOf(TranscriptSegment("text", "", "   ")))
+            ),
+            codeBlockCount = 0,
+            markdownContent = ""
+        )
+        val combinedReply = CompressionService.extractFinalTurnFromTranscript(
+            transcript = multiTurnWithEmptyTrailing,
+            sentPromptText = filePrompt,
+            baselineTurnCount = 2
+        )
+        assertTrue(combinedReply.contains("Part 1 of summary."))
+        assertTrue(combinedReply.contains("CompressionService.kt"))
+        assertFalse(combinedReply.contains("Old answer"))
+        assertTrue(combinedReply.length > 120)
+
+        var sawPreferFile = false
+        var sawFilePrompt = ""
+        var sawTranscriptChars = 0
+        val delegate = object : WebTabSummarizerDelegate {
+            override suspend fun summarizeViaWebTab(
+                summarizerTabId: String,
+                promptText: String,
+                onProgress: (String) -> Unit
+            ): String? = null
+
+            override suspend fun summarizeViaWebTabWithTranscriptFile(
+                summarizerTabId: String,
+                inlinePromptText: String,
+                fileAttachmentPromptText: String,
+                transcriptMarkdownContent: String,
+                fileName: String,
+                preferFileAttachment: Boolean,
+                onProgress: (String) -> Unit
+            ): String {
+                sawPreferFile = preferFileAttachment
+                sawFilePrompt = fileAttachmentPromptText
+                sawTranscriptChars = transcriptMarkdownContent.length
+                return combinedReply
+            }
+        }
+        val longTranscript = "## User\n" + "Detailed engineering discussion. ".repeat(260)
+        val res = CompressionService().compressTranscript(
+            markdownTranscript = longTranscript,
+            settings = CompressionSettings(
+                summarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER,
+                summarizerTabId = "chatgpt-1"
+            ),
+            webTabDelegate = delegate
+        )
+        assertTrue(sawPreferFile)
+        assertTrue(sawFilePrompt.startsWith("Analyze the attached .md conversation transcript"))
+        assertTrue(sawTranscriptChars > CompressionService.WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS)
+        assertTrue(CompressionService.hasFiveSectionHeadings(res.handoffBriefText))
     }
 
     @Test

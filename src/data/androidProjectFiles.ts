@@ -154,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strict real-AI summarization compiler (Cookie-Safe Web-Tab AI delegate & External API via CookieJar.NO_COOKIES) with zero local/regex fallback, prompt-echo & nav-reset completion detection (2.5s stability), Test Connection probe, split-only 413 retry, and diagnostics.',
+    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) collecting ALL post-prompt assistant turns, requiring >120 chars + 2.5s stability with streaming inactive, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
     content: compressionServiceKt,
   },
   {
@@ -162,7 +162,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'HandoffInjector.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'ChatHub + ChatGPTBox injector: Shadow-DOM & iframe traversal, computed visibility/inert guards, IME compositionend, delta _valueTracker, didApplyPrompt verification, Trusted-Types <p> fallback, composed events, accept-type filter, and pasteHandled drag-drop.',
+    summary: 'Shadow-DOM & iframe prompt injector with compatible file-input detection (buildHasCompatibleFileInputScript), IME compositionend, delta _valueTracker, didApplyPrompt check, Trusted-Types <p> fallback, strict markdown accept filtering, and File attachment.',
     content: handoffInjectorKt,
   },
   {
@@ -170,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization, NonCancellable Web-Tab AI cleanup, deterministic topic ordering, slot-closure remapping, transient about:blank filtering, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization, long-transcript handoff_source_transcript.md Web-Tab attachment via FileProvider with automatic inline fallback, NonCancellable cleanup, deterministic topics, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -242,7 +242,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExporter.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'Exports transcripts (.md), handoff briefs (.txt), and WebView binary/blob downloads to internal storage and MediaStore Downloads.',
+    summary: 'Exports transcripts (.md), handoff briefs (.txt), temporary handoff_source_transcript.md attachments, and WebView binary downloads to internal storage and MediaStore Downloads.',
     content: transcriptExporterKt,
   },
   {
@@ -378,7 +378,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionServiceTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying 6 provider presets, strict Web-Tab AI & External API validation, explicit errors on missing API keys, Test Connection probe, CookieJar.NO_COOKIES, and normalizeConversationChainKey.',
+    summary: 'JUnit 4 tests verifying multi-turn post-prompt aggregation, >120-char + 2.5s inactive-streaming completion, >6,000-char .md attachment delegation, attachment echo stripping, Test Connection probe, CookieJar.NO_COOKIES, and normalizeConversationChainKey.',
     content: compressionServiceTestKt,
   },
   {
@@ -386,7 +386,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'HandoffInjectorTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying quota-aware raw .md auto-suggest policy, Brief-Only vs Raw .md prompts, iframe/inert/visibility guards, IME compositionend, Trusted-Types <p> fallback, pasteHandled drag-drop, markdown file filter, and zero auto-submit.',
+    summary: 'JUnit 4 tests verifying compatible file-input availability detection, quota-aware raw .md auto-suggest policy, iframe/inert/visibility guards, IME compositionend, Trusted-Types <p> fallback, markdown file filter, and zero auto-submit.',
     content: handoffInjectorTestKt,
   },
 ];

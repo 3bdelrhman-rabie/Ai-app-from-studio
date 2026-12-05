@@ -73,6 +73,19 @@ class TranscriptExporter(private val appContext: Context) {
         )
     }
 
+    fun writeTemporaryTranscriptFile(
+        fileName: String = "handoff_source_transcript.md",
+        content: String
+    ): File {
+        val safeName = fileName
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank { "handoff_source_transcript.md" }
+        val internalDir = File(appContext.filesDir, "transcripts").apply { mkdirs() }
+        val tempFile = File(internalDir, safeName)
+        tempFile.writeText(content, Charsets.UTF_8)
+        return tempFile
+    }
+
     fun exportBinaryDownload(
         fileName: String,
         mimeType: String,

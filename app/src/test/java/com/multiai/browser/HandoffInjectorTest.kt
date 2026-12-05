@@ -121,13 +121,14 @@ class HandoffInjectorTest {
         assertFalse(HandoffInjector.isFileChooserCompatibleWithMarkdown(arrayOf("image/*", "video/*")))
 
         val parsed = HandoffInjector.parseAttachmentResult(
-            "{\"attached\":true,\"pasted\":true,\"pasteHandled\":false,\"inputMatched\":true,\"matchedInputCount\":1,\"dropped\":false}"
+            "{\"attached\":true,\"pasted\":true,\"pasteHandled\":false,\"inputMatched\":true,\"matchedInputCount\":1,\"hasCompatibleFileInput\":true,\"dropped\":false}"
         )
         assertTrue(parsed.attached)
         assertTrue(parsed.pasted)
         assertFalse(parsed.pasteHandled)
         assertTrue(parsed.inputMatched)
         assertTrue(parsed.matchedInputCount == 1)
+        assertTrue(parsed.hasCompatibleFileInput)
 
         val profile = ScraperProfile(
             providerId = "gemini",
@@ -161,5 +162,12 @@ class HandoffInjectorTest {
         assertTrue(attachScript.contains("pasteHandled"))
         assertTrue(attachScript.contains("!pasteHandled && !inputMatched"))
         assertTrue(attachScript.contains("matchedInputCount"))
+        assertTrue(attachScript.contains("hasCompatibleFileInput"))
+
+        val checkFileInputScript = HandoffInjector.buildHasCompatibleFileInputScript(profile)
+        assertTrue(checkFileInputScript.contains("isCompatibleFileInput"))
+        assertTrue(checkFileInputScript.contains("hasCompatibleFileInput"))
+        assertTrue(HandoffInjector.parseHasCompatibleFileInputResult("{\"hasCompatibleFileInput\":true}"))
+        assertFalse(HandoffInjector.parseHasCompatibleFileInputResult("{\"hasCompatibleFileInput\":false}"))
     }
 }

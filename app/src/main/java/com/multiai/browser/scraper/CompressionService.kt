@@ -45,6 +45,16 @@ fun interface WebTabSummarizerDelegate {
         promptText: String,
         onProgress: (String) -> Unit
     ): String?
+
+    suspend fun summarizeViaWebTabWithTranscriptFile(
+        summarizerTabId: String,
+        inlinePromptText: String,
+        fileAttachmentPromptText: String,
+        transcriptMarkdownContent: String,
+        fileName: String,
+        preferFileAttachment: Boolean,
+        onProgress: (String) -> Unit
+    ): String? = summarizeViaWebTab(summarizerTabId, inlinePromptText, onProgress)
 }
 
 /**
@@ -197,16 +207,28 @@ class CompressionService(
         }
 
         onProgress("Summarizing conversation with AI (Web-Tab $summarizerTabId)...")
-        val promptText = buildWebTabSummarizerPrompt(
+        val inlinePromptText = buildWebTabSummarizerPrompt(
             combinedInput = combinedInput,
             previousHandoffBrief = previousHandoffBrief,
             chainId = chainId,
             hopNumber = hopNumber,
             targetBudgetChars = settings.targetBudgetChars
         )
-        val rawResponse = webTabDelegate.summarizeViaWebTab(
+        val fileAttachmentPromptText = buildWebTabFileAttachmentPrompt(
+            previousHandoffBrief = previousHandoffBrief,
+            chainId = chainId,
+            hopNumber = hopNumber,
+            targetBudgetChars = settings.targetBudgetChars,
+            fileName = WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME
+        )
+        val preferFileAttachment = combinedInput.length > WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS
+        val rawResponse = webTabDelegate.summarizeViaWebTabWithTranscriptFile(
             summarizerTabId = summarizerTabId,
-            promptText = promptText,
+            inlinePromptText = inlinePromptText,
+            fileAttachmentPromptText = fileAttachmentPromptText,
+            transcriptMarkdownContent = combinedInput,
+            fileName = WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
+            preferFileAttachment = preferFileAttachment,
             onProgress = onProgress
         )?.trim().orEmpty()
 
@@ -638,6 +660,8 @@ class CompressionService(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         const val VERBATIM_TAIL_TURNS = 6
+        const val WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS = 6_000
+        const val WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME = "handoff_source_transcript.md"
 
         const val ZERO_INFO_LOSS_SYSTEM_PROMPT = """You are a High-Density Lossless State Transfer compiler combining Operit-Style Two-Tier Context Compaction, Cline File/Code Deduplication, and Roo Code Structured Condensing (>90% actionable retention) so the receiving AI resumes seamlessly with zero information loss.
 TIER 1 ([CONTEXT COMPACTION — VERIFIED STATE]): Compress earlier turns (Turn 1 to Turn N-6) into structured verified state covering Core Goal, Locked Decisions & User Corrections, exact latest active code/schemas/paths/endpoints (deduplicating superseded earlier drafts), and Unresolved Bugs (excluding bugs already fixed in later turns).
@@ -749,6 +773,28 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
                 appendLine()
                 append(combinedInput)
             }
+        }
+
+        fun buildWebTabFileAttachmentPrompt(
+            previousHandoffBrief: String?,
+            chainId: String?,
+            hopNumber: Int,
+            targetBudgetChars: Int,
+            fileName: String = WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME
+        ): String {
+            val chainGuidance = if (!previousHandoffBrief.isNullOrBlank() && hopNumber > 1) {
+                "MULTI-HOP MERGE (Hop #$hopNumber · Chain ${chainId ?: "active"}): The attached `.md` file includes the PREVIOUS HANDOFF BRIEF plus new conversation turns; carry forward ALL locked decisions, file paths, latest active code, and unresolved bugs unless superseded or resolved.\n\n"
+            } else {
+                ""
+            }
+            return buildString {
+                appendLine("Analyze the attached .md conversation transcript (`$fileName`) and produce the complete structured handoff summary directly as plain Markdown text in your reply under $targetBudgetChars characters (no preamble or conversational chatter).")
+                appendLine()
+                if (chainGuidance.isNotEmpty()) {
+                    append(chainGuidance)
+                }
+                append(ZERO_INFO_LOSS_SYSTEM_PROMPT)
+            }.trimEnd()
         }
 
         private fun usesMaxCompletionTokens(modelName: String): Boolean {
@@ -1126,7 +1172,10 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
         )
 
         fun isEchoedSentPrompt(candidateText: String, sentPromptText: String): Boolean {
-            val normCandidate = candidateText.replace(Regex("\\s+"), " ").trim()
+            val strippedCandidate = candidateText
+                .replace(Regex("(?im)^\\s*-\\s*Attachment:\\s*[^\\n]+\\s*$"), " ")
+                .replace(Regex("^\\s*(?:You said|You)\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+            val normCandidate = strippedCandidate.replace(Regex("\\s+"), " ").trim()
             val normPrompt = sentPromptText.replace(Regex("\\s+"), " ").trim()
             if (normCandidate.isEmpty() || normPrompt.isEmpty()) return false
             if (normCandidate == normPrompt) return true
@@ -1161,7 +1210,7 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             lastObservedLength: Int,
             lastLengthChangedAtMs: Long,
             nowMs: Long,
-            minReplyChars: Int = 100,
+            minReplyChars: Int = 120,
             stabilityWindowMs: Long = 2_500L,
             initialLastAssistantText: String = "",
             sentPromptText: String = ""
@@ -1185,7 +1234,7 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             }
             val updatedChangedAtMs = if (currentLength != lastObservedLength) nowMs else lastLengthChangedAtMs
             val stableForMs = (nowMs - updatedChangedAtMs).coerceAtLeast(0L)
-            val completed = !isStreaming || stableForMs >= stabilityWindowMs
+            val completed = !isStreaming && stableForMs >= stabilityWindowMs
             return WebTabPollEvaluation(
                 shouldReturnNow = completed,
                 nextLastLength = currentLength,
@@ -1207,45 +1256,61 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
 
         fun extractFinalTurnFromTranscript(
             transcript: ExtractedTranscript,
-            sentPromptText: String = ""
+            sentPromptText: String = "",
+            baselineTurnCount: Int = 0
         ): String {
             if (transcript.messages.isEmpty()) return ""
-            val promptIdx = if (sentPromptText.isBlank()) {
+            val hasPromptAnchor = sentPromptText.isNotBlank()
+            val promptIdx = if (!hasPromptAnchor) {
                 -1
             } else {
                 transcript.messages.indexOfLast { msg ->
                     isEchoedSentPrompt(renderTranscriptMessage(msg), sentPromptText)
                 }
             }
-            val searchScope = if (promptIdx >= 0) {
-                transcript.messages.drop(promptIdx + 1)
-            } else {
-                transcript.messages
-            }
-            if (searchScope.isEmpty()) return ""
 
-            val assistantCandidate = searchScope
-                .asReversed()
-                .firstOrNull { msg ->
-                    if (!msg.role.equals("assistant", ignoreCase = true)) return@firstOrNull false
-                    val rendered = renderTranscriptMessage(msg)
-                    rendered.isNotBlank() && (sentPromptText.isBlank() || !isEchoedSentPrompt(rendered, sentPromptText))
-                }
-            if (assistantCandidate != null) {
-                return renderTranscriptMessage(assistantCandidate)
-            }
-            if (sentPromptText.isBlank()) {
-                return searchScope.lastOrNull()?.let { renderTranscriptMessage(it) }.orEmpty()
-            }
-            if (promptIdx >= 0 || transcript.usedHeuristicFallback || transcript.messages.size > 1) {
-                val nonPromptFallback = searchScope
+            if (!hasPromptAnchor && baselineTurnCount <= 0) {
+                val lastAssistant = transcript.messages
                     .asReversed()
                     .firstOrNull { msg ->
-                        val rendered = renderTranscriptMessage(msg)
-                        rendered.isNotBlank() && !isEchoedSentPrompt(rendered, sentPromptText)
+                        msg.role.equals("assistant", ignoreCase = true) &&
+                            renderTranscriptMessage(msg).isNotBlank()
                     }
-                if (nonPromptFallback != null) {
-                    return renderTranscriptMessage(nonPromptFallback)
+                return if (lastAssistant != null) {
+                    renderTranscriptMessage(lastAssistant)
+                } else {
+                    transcript.messages.lastOrNull()?.let { renderTranscriptMessage(it) }.orEmpty()
+                }
+            }
+
+            val postPromptTurnCount = when {
+                promptIdx >= 0 -> promptIdx + 1
+                baselineTurnCount in 1..transcript.messages.size -> baselineTurnCount
+                else -> 0
+            }
+            val searchScope = transcript.messages.drop(postPromptTurnCount)
+            if (searchScope.isEmpty()) return ""
+
+            val assistantReplies = searchScope.mapNotNull { msg ->
+                if (!msg.role.equals("assistant", ignoreCase = true)) return@mapNotNull null
+                val rendered = renderTranscriptMessage(msg)
+                if (rendered.isBlank()) return@mapNotNull null
+                if (hasPromptAnchor && isEchoedSentPrompt(rendered, sentPromptText)) return@mapNotNull null
+                rendered
+            }
+            if (assistantReplies.isNotEmpty()) {
+                return assistantReplies.joinToString("\n\n")
+            }
+
+            if (promptIdx >= 0 || baselineTurnCount > 0 || transcript.usedHeuristicFallback || transcript.messages.size > 1) {
+                val nonPromptReplies = searchScope.mapNotNull { msg ->
+                    val rendered = renderTranscriptMessage(msg)
+                    if (rendered.isBlank()) return@mapNotNull null
+                    if (hasPromptAnchor && isEchoedSentPrompt(rendered, sentPromptText)) return@mapNotNull null
+                    rendered
+                }
+                if (nonPromptReplies.isNotEmpty()) {
+                    return nonPromptReplies.joinToString("\n\n")
                 }
             }
             return if (promptIdx >= 0) "" else renderTranscriptMessage(searchScope.last())

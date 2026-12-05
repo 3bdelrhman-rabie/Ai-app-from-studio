@@ -607,6 +607,9 @@ export function validateAndRepairExternalSummary(params: {
   return `${normalized}\n`;
 }
 
+export const WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS = 6_000;
+export const WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME = 'handoff_source_transcript.md';
+
 export function buildWebTabSummarizerPrompt(params: {
   combinedInput: string;
   previousHandoffBrief?: string | null;
@@ -628,6 +631,32 @@ export function buildWebTabSummarizerPrompt(params: {
   ].join('\n');
 }
 
+export function buildWebTabFileAttachmentPrompt(params: {
+  previousHandoffBrief?: string | null;
+  chainId?: string | null;
+  hopNumber?: number;
+  targetBudgetChars: number;
+  fileName?: string;
+}): string {
+  const {
+    previousHandoffBrief,
+    chainId,
+    hopNumber = 1,
+    targetBudgetChars,
+    fileName = WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
+  } = params;
+  const chainGuidance =
+    previousHandoffBrief?.trim() && hopNumber > 1
+      ? `MULTI-HOP MERGE (Hop #${hopNumber} · Chain ${chainId || 'active'}): The attached \`.md\` file includes the PREVIOUS HANDOFF BRIEF plus new conversation turns; carry forward ALL locked decisions, file paths, latest active code, and unresolved bugs unless superseded or resolved.\n\n`
+      : '';
+  return [
+    `Analyze the attached .md conversation transcript (\`${fileName}\`) and produce the complete structured handoff summary directly as plain Markdown text in your reply under ${targetBudgetChars} characters (no preamble or conversational chatter).`,
+    '',
+    ...(chainGuidance ? [chainGuidance.trimEnd()] : []),
+    ZERO_INFO_LOSS_SYSTEM_PROMPT,
+  ].join('\n');
+}
+
 export interface WebTabPollEvaluation {
   shouldReturnNow: boolean;
   nextLastLength: number;
@@ -637,7 +666,10 @@ export interface WebTabPollEvaluation {
 }
 
 export function isEchoedSentPrompt(candidateText: string, sentPromptText: string): boolean {
-  const normCandidate = candidateText.replace(/\s+/g, ' ').trim();
+  const strippedCandidate = candidateText
+    .replace(/^\s*-\s*Attachment:\s*[^\n]+\s*$/gim, ' ')
+    .replace(/^\s*(?:You said|You)\s*:\s*/i, '');
+  const normCandidate = strippedCandidate.replace(/\s+/g, ' ').trim();
   const normPrompt = sentPromptText.replace(/\s+/g, ' ').trim();
   if (!normCandidate || !normPrompt) return false;
   if (normCandidate === normPrompt) return true;
@@ -693,11 +725,13 @@ function renderTranscriptMessageLike(message: ExtractedMessageLike): string {
 
 export function extractFinalTurnFromTranscript(
   transcript: ExtractedTranscriptLike,
-  sentPromptText = ''
+  sentPromptText = '',
+  baselineTurnCount = 0
 ): string {
   if (!transcript.messages.length) return '';
+  const hasPromptAnchor = Boolean(sentPromptText.trim());
   let promptIdx = -1;
-  if (sentPromptText.trim()) {
+  if (hasPromptAnchor) {
     for (let i = transcript.messages.length - 1; i >= 0; i -= 1) {
       if (isEchoedSentPrompt(renderTranscriptMessageLike(transcript.messages[i]), sentPromptText)) {
         promptIdx = i;
@@ -705,29 +739,54 @@ export function extractFinalTurnFromTranscript(
       }
     }
   }
-  const searchScope =
-    promptIdx >= 0 ? transcript.messages.slice(promptIdx + 1) : transcript.messages;
+
+  if (!hasPromptAnchor && baselineTurnCount <= 0) {
+    for (let i = transcript.messages.length - 1; i >= 0; i -= 1) {
+      const msg = transcript.messages[i];
+      if (msg.role.toLowerCase() === 'assistant') {
+        const rendered = renderTranscriptMessageLike(msg);
+        if (rendered) return rendered;
+      }
+    }
+    return renderTranscriptMessageLike(transcript.messages[transcript.messages.length - 1]);
+  }
+
+  const postPromptTurnCount =
+    promptIdx >= 0
+      ? promptIdx + 1
+      : baselineTurnCount >= 1 && baselineTurnCount <= transcript.messages.length
+        ? baselineTurnCount
+        : 0;
+  const searchScope = transcript.messages.slice(postPromptTurnCount);
   if (!searchScope.length) return '';
 
-  for (let i = searchScope.length - 1; i >= 0; i -= 1) {
-    const msg = searchScope[i];
+  const assistantReplies: string[] = [];
+  for (const msg of searchScope) {
     if (msg.role.toLowerCase() !== 'assistant') continue;
     const rendered = renderTranscriptMessageLike(msg);
-    if (rendered && (!sentPromptText.trim() || !isEchoedSentPrompt(rendered, sentPromptText))) {
-      return rendered;
+    if (!rendered) continue;
+    if (hasPromptAnchor && isEchoedSentPrompt(rendered, sentPromptText)) continue;
+    assistantReplies.push(rendered);
+  }
+  if (assistantReplies.length > 0) {
+    return assistantReplies.join('\n\n');
+  }
+
+  if (
+    promptIdx >= 0 ||
+    baselineTurnCount > 0 ||
+    transcript.usedHeuristicFallback ||
+    transcript.messages.length > 1
+  ) {
+    const nonPromptReplies: string[] = [];
+    for (const msg of searchScope) {
+      const rendered = renderTranscriptMessageLike(msg);
+      if (!rendered) continue;
+      if (hasPromptAnchor && isEchoedSentPrompt(rendered, sentPromptText)) continue;
+      nonPromptReplies.push(rendered);
     }
-  }
-
-  if (!sentPromptText.trim()) {
-    return renderTranscriptMessageLike(searchScope[searchScope.length - 1]);
-  }
-
-  if (promptIdx >= 0 || transcript.usedHeuristicFallback || transcript.messages.length > 1) {
-    for (let i = searchScope.length - 1; i >= 0; i -= 1) {
-      const rendered = renderTranscriptMessageLike(searchScope[i]);
-      if (rendered && !isEchoedSentPrompt(rendered, sentPromptText)) {
-        return rendered;
-      }
+    if (nonPromptReplies.length > 0) {
+      return nonPromptReplies.join('\n\n');
     }
   }
 
@@ -774,7 +833,7 @@ export function evaluateWebTabResponseCompletion(params: {
     lastObservedLength,
     lastLengthChangedAtMs,
     nowMs,
-    minReplyChars = 100,
+    minReplyChars = 120,
     stabilityWindowMs = 2_500,
     initialLastAssistantText = '',
     sentPromptText = '',
@@ -803,7 +862,7 @@ export function evaluateWebTabResponseCompletion(params: {
   const updatedChangedAtMs =
     currentLength !== lastObservedLength ? nowMs : lastLengthChangedAtMs;
   const stableForMs = Math.max(0, nowMs - updatedChangedAtMs);
-  const completed = !isStreaming || stableForMs >= stabilityWindowMs;
+  const completed = !isStreaming && stableForMs >= stabilityWindowMs;
   return {
     shouldReturnNow: completed,
     nextLastLength: currentLength,
@@ -1110,6 +1169,14 @@ async function summarizeChunksViaLlm(params: {
   });
 }
 
+export interface WebTabSummarizeOptions {
+  inlinePromptText: string;
+  fileAttachmentPromptText: string;
+  transcriptMarkdownContent: string;
+  fileName: string;
+  preferFileAttachment: boolean;
+}
+
 export async function compressTranscriptWithSettings(params: {
   markdown: string;
   providerLabel: string;
@@ -1120,7 +1187,8 @@ export async function compressTranscriptWithSettings(params: {
   hopNumber?: number;
   webTabSummarize?: (
     summarizerTabId: string,
-    promptText: string
+    promptText: string,
+    options?: WebTabSummarizeOptions
   ) => Promise<string | null>;
   onProgress?: (status: string) => void;
 }): Promise<{
@@ -1183,14 +1251,31 @@ export async function compressTranscriptWithSettings(params: {
       throw new Error('Web-Tab AI summarizer is not available in this context.');
     }
     onProgress?.(`Summarizing conversation with AI (Web-Tab ${summarizerTabId})...`);
-    const promptText = buildWebTabSummarizerPrompt({
+    const inlinePromptText = buildWebTabSummarizerPrompt({
       combinedInput,
       previousHandoffBrief,
       chainId,
       hopNumber,
       targetBudgetChars: targetBudget,
     });
-    const rawResponse = (await webTabSummarize(summarizerTabId, promptText))?.trim() ?? '';
+    const fileAttachmentPromptText = buildWebTabFileAttachmentPrompt({
+      previousHandoffBrief,
+      chainId,
+      hopNumber,
+      targetBudgetChars: targetBudget,
+      fileName: WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
+    });
+    const preferFileAttachment = combinedInput.length > WEB_TAB_FILE_ATTACH_THRESHOLD_CHARS;
+    const rawResponse =
+      (
+        await webTabSummarize(summarizerTabId, inlinePromptText, {
+          inlinePromptText,
+          fileAttachmentPromptText,
+          transcriptMarkdownContent: combinedInput,
+          fileName: WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
+          preferFileAttachment,
+        })
+      )?.trim() ?? '';
     if (!rawResponse) {
       throw new Error(
         `Web-Tab AI (${summarizerTabId}) returned an empty response. Ensure you are signed in and try again.`

@@ -90,6 +90,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var heldFilePathCallback: ValueCallback<Array<Uri>>? = null
     private var heldFileChooserParams: WebChromeClient.FileChooserParams? = null
     private var pendingAudioPermissionRequest: PermissionRequest? = null
+    @Volatile
+    private var pendingSummarizerTempMdPath: String? = null
 
     private val scraperConfigRepository = ScraperConfigRepository(application.applicationContext)
     private val settingsRepository = CompressionSettingsRepository(application.applicationContext)
@@ -1589,13 +1591,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val settings = settingsRepository.getCurrent()
-                val webTabDelegate = WebTabSummarizerDelegate { summarizerTabId, promptText, onProgress ->
-                    summarizeViaWebTabPool(
-                        sourceTab = targetTab,
-                        summarizerTabId = summarizerTabId,
-                        promptText = promptText,
-                        onProgress = onProgress
-                    )
+                val webTabDelegate = object : WebTabSummarizerDelegate {
+                    override suspend fun summarizeViaWebTab(
+                        summarizerTabId: String,
+                        promptText: String,
+                        onProgress: (String) -> Unit
+                    ): String? {
+                        return summarizeViaWebTabPool(
+                            sourceTab = targetTab,
+                            summarizerTabId = summarizerTabId,
+                            inlinePromptText = promptText,
+                            fileAttachmentPromptText = promptText,
+                            transcriptMarkdownContent = "",
+                            fileName = CompressionService.WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
+                            preferFileAttachment = false,
+                            onProgress = onProgress
+                        )
+                    }
+
+                    override suspend fun summarizeViaWebTabWithTranscriptFile(
+                        summarizerTabId: String,
+                        inlinePromptText: String,
+                        fileAttachmentPromptText: String,
+                        transcriptMarkdownContent: String,
+                        fileName: String,
+                        preferFileAttachment: Boolean,
+                        onProgress: (String) -> Unit
+                    ): String? {
+                        return summarizeViaWebTabPool(
+                            sourceTab = targetTab,
+                            summarizerTabId = summarizerTabId,
+                            inlinePromptText = inlinePromptText,
+                            fileAttachmentPromptText = fileAttachmentPromptText,
+                            transcriptMarkdownContent = transcriptMarkdownContent,
+                            fileName = fileName,
+                            preferFileAttachment = preferFileAttachment,
+                            onProgress = onProgress
+                        )
+                    }
                 }
 
                 val compressionResult = try {
@@ -1783,7 +1816,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun summarizeViaWebTabPool(
         sourceTab: TabUiState,
         summarizerTabId: String,
-        promptText: String,
+        inlinePromptText: String,
+        fileAttachmentPromptText: String,
+        transcriptMarkdownContent: String,
+        fileName: String,
+        preferFileAttachment: Boolean,
         onProgress: (String) -> Unit
     ): String = withContext(Dispatchers.Main) {
         if (summarizerTabId == sourceTab.tabId) {
@@ -1805,6 +1842,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        var tempMdFile: File? = null
         try {
             webViewPool.getOrCreateAsync(
                 tabId = sumTab.tabId,
@@ -1879,8 +1917,43 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val initialTotalCount = baselineTranscript.messages.size
             val initialLastAssistantText = CompressionService.extractFinalTurnFromTranscript(baselineTranscript)
 
-            onProgress("Summarizing conversation with AI (${sumTab.customLabel})...")
-            val injectScript = HandoffInjector.buildInjectPromptScript(sumProfile, promptText)
+            var effectivePromptText = inlinePromptText
+            var usedFileAttachment = false
+            if (preferFileAttachment && transcriptMarkdownContent.isNotBlank()) {
+                val hasInputScript = HandoffInjector.buildHasCompatibleFileInputScript(sumProfile)
+                val hasInputEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, hasInputScript)
+                val hasCompatibleFileInput = HandoffInjector.parseHasCompatibleFileInputResult(hasInputEval)
+                if (hasCompatibleFileInput) {
+                    val safeFileName = fileName.ifBlank { CompressionService.WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME }
+                    tempMdFile = withContext(Dispatchers.IO) {
+                        transcriptExporter.writeTemporaryTranscriptFile(
+                            fileName = safeFileName,
+                            content = transcriptMarkdownContent
+                        )
+                    }
+                    pendingSummarizerTempMdPath = tempMdFile?.absolutePath
+                    val attachScript = HandoffInjector.buildAttachMarkdownFileScript(
+                        profile = sumProfile,
+                        fileName = safeFileName,
+                        fileContent = transcriptMarkdownContent
+                    )
+                    val attachEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, attachScript)
+                    val attachResult = HandoffInjector.parseAttachmentResult(attachEval)
+                    if (attachResult.inputMatched || attachResult.pasteHandled) {
+                        usedFileAttachment = true
+                        effectivePromptText = fileAttachmentPromptText
+                        onProgress("Attached $safeFileName — sending summary prompt to ${sumTab.customLabel}...")
+                        delay(450L)
+                    } else {
+                        pendingSummarizerTempMdPath = null
+                    }
+                }
+            }
+
+            if (!usedFileAttachment) {
+                onProgress("Summarizing conversation with AI (${sumTab.customLabel})...")
+            }
+            val injectScript = HandoffInjector.buildInjectPromptScript(sumProfile, effectivePromptText)
             val injectEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, injectScript)
             val injectParsed = HandoffInjector.parseInjectionResult(injectEval)
             if (!injectParsed.injected) {
@@ -1894,13 +1967,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             var submitEval: String? = null
             var submitParsed: JSONObject? = null
             var submitted = false
-            for (attempt in 1..6) {
+            val maxSubmitAttempts = if (usedFileAttachment) 12 else 6
+            for (attempt in 1..maxSubmitAttempts) {
                 submitEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, submitScript)
                 submitParsed = submitEval?.let { parseEvalJsonObject(it) }
                 submitted = submitParsed?.optBoolean("submitted", false) == true
                 if (submitted) break
-                if (attempt < 6) {
-                    delay(300L)
+                if (attempt < maxSubmitAttempts) {
+                    delay(if (usedFileAttachment) 350L else 300L)
                 }
             }
             if (!submitted) {
@@ -1956,7 +2030,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                     val latestTurnText = CompressionService.extractFinalTurnFromTranscript(
                         transcript = extractedTranscript,
-                        sentPromptText = promptText
+                        sentPromptText = effectivePromptText,
+                        baselineTurnCount = initialTotalCount
                     )
                     val useTotalFallback = assistantTurns.isEmpty() &&
                         (extractedTranscript.usedHeuristicFallback || extractedTranscript.messages.size > 1)
@@ -1979,10 +2054,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         lastObservedLength = lastObservedLength,
                         lastLengthChangedAtMs = lastLengthChangedAtMs,
                         nowMs = System.currentTimeMillis(),
-                        minReplyChars = 100,
+                        minReplyChars = 120,
                         stabilityWindowMs = 2_500L,
                         initialLastAssistantText = initialLastAssistantText,
-                        sentPromptText = promptText
+                        sentPromptText = effectivePromptText
                     )
                     lastObservedLength = evaluation.nextLastLength
                     lastLengthChangedAtMs = evaluation.nextLastChangedAtMs
@@ -2014,6 +2089,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             responseText
         } finally {
             withContext(NonCancellable) {
+                pendingSummarizerTempMdPath = null
+                withContext(Dispatchers.IO) {
+                    runCatching { tempMdFile?.delete() }
+                }
                 val currentActiveTab = _uiState.value.activeTab ?: sourceTab
                 // Restore the active foreground tab's CookieManager session BEFORE clearing
                 // busy-summarizer state so lifecycle sync keeps the foreground tab resumed.
@@ -2513,10 +2592,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         filePathCallback: ValueCallback<Array<Uri>>?,
         fileChooserParams: WebChromeClient.FileChooserParams?
     ): Boolean {
-        val banner = _uiState.value.activeHandoffBanner
         val acceptsMarkdown = HandoffInjector.isFileChooserCompatibleWithMarkdown(
             fileChooserParams?.acceptTypes
         )
+        val summarizerMdUri = pendingSummarizerTempMdPath?.let { getShareableRawMdUri(it) }
+        if (acceptsMarkdown && summarizerMdUri != null) {
+            pendingSummarizerTempMdPath = null
+            filePathCallback?.onReceiveValue(arrayOf(summarizerMdUri))
+            return true
+        }
+        val banner = _uiState.value.activeHandoffBanner
         val shareableUri = banner?.let { getShareableRawMdUri(it.event.rawTranscriptPath) }
         if (banner != null && acceptsMarkdown && shareableUri != null) {
             if (_uiState.value.autoAttachRawMdOnFileChooser) {

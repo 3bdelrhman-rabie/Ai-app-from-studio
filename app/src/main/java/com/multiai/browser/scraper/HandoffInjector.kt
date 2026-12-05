@@ -16,6 +16,7 @@ data class MarkdownAttachResult(
     val pasteHandled: Boolean = false,
     val inputMatched: Boolean = false,
     val matchedInputCount: Int = 0,
+    val hasCompatibleFileInput: Boolean = false,
     val dropped: Boolean = false,
     val reason: String? = null
 )
@@ -212,6 +213,56 @@ object HandoffInjector {
                 }
     """
 
+    fun buildHasCompatibleFileInputScript(profile: ScraperProfile): String {
+        val fileSelector = JSONObject.quote(profile.fileInputSelector ?: "input[type='file']")
+        return """
+            (function() {
+              try {
+                $DEEP_DOM_HELPERS_JS
+                var fileSelList = [$fileSelector, "input[type='file']"];
+                var seen = [];
+                var compatibleCount = 0;
+                var totalCount = 0;
+                for (var s = 0; s < fileSelList.length; s++) {
+                  if (!fileSelList[s]) continue;
+                  var matched = queryAllDeep(document, fileSelList[s]);
+                  for (var i = 0; i < matched.length; i++) {
+                    var el = matched[i];
+                    if (!el || seen.indexOf(el) !== -1) continue;
+                    seen.push(el);
+                    if (el.disabled) continue;
+                    totalCount += 1;
+                    if (isCompatibleFileInput(el)) {
+                      compatibleCount += 1;
+                    }
+                  }
+                }
+                return JSON.stringify({
+                  hasCompatibleFileInput: compatibleCount > 0,
+                  compatibleCount: compatibleCount,
+                  totalCount: totalCount
+                });
+              } catch (e) {
+                return JSON.stringify({
+                  hasCompatibleFileInput: false,
+                  compatibleCount: 0,
+                  totalCount: 0,
+                  reason: String(e && e.message ? e.message : e)
+                });
+              }
+            })();
+        """.trimIndent()
+    }
+
+    fun parseHasCompatibleFileInputResult(rawEvalResult: String?): Boolean {
+        val unwrapped = unwrapEvaluateJavascriptJson(rawEvalResult) ?: return false
+        return try {
+            JSONObject(unwrapped).optBoolean("hasCompatibleFileInput", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun buildAttachMarkdownFileScript(
         profile: ScraperProfile,
         fileName: String,
@@ -290,7 +341,7 @@ object HandoffInjector {
                     compatibleInputs.push(candidateInputs[c]);
                   }
                 }
-                var targetInputs = compatibleInputs.length > 0 ? compatibleInputs : candidateInputs;
+                var targetInputs = compatibleInputs;
 
                 for (var k = 0; k < targetInputs.length; k++) {
                   var fileInput = targetInputs[k];
@@ -367,6 +418,7 @@ object HandoffInjector {
                   pasteHandled: pasteHandled,
                   inputMatched: inputMatched,
                   matchedInputCount: matchedInputCount,
+                  hasCompatibleFileInput: compatibleInputs.length > 0,
                   dropped: dropped
                 });
               } catch (e) {
@@ -376,6 +428,7 @@ object HandoffInjector {
                   pasteHandled: false,
                   inputMatched: false,
                   matchedInputCount: 0,
+                  hasCompatibleFileInput: false,
                   dropped: false,
                   reason: String(e && e.message ? e.message : e)
                 });
@@ -733,6 +786,7 @@ object HandoffInjector {
                 pasteHandled = obj.optBoolean("pasteHandled", false),
                 inputMatched = obj.optBoolean("inputMatched", false),
                 matchedInputCount = obj.optInt("matchedInputCount", 0),
+                hasCompatibleFileInput = obj.optBoolean("hasCompatibleFileInput", false),
                 dropped = obj.optBoolean("dropped", false),
                 reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" }
             )
