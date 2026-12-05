@@ -154,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) collecting ALL post-prompt assistant turns, requiring >120 chars + 2.5s stability with streaming inactive, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
+    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) with direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, SPA-redirect-safe >100-char + 2.5s stability detection without turn-count gating, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
     content: compressionServiceKt,
   },
   {
@@ -170,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization, long-transcript handoff_source_transcript.md Web-Tab attachment via FileProvider with automatic inline fallback, NonCancellable cleanup, deterministic topics, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization using direct assistant-bubble polling with TranscriptExtractor fallback, long-transcript handoff_source_transcript.md Web-Tab attachment via FileProvider, NonCancellable cleanup, deterministic topics, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -378,7 +378,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionServiceTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying multi-turn post-prompt aggregation, >120-char + 2.5s inactive-streaming completion, >6,000-char .md attachment delegation, attachment echo stripping, Test Connection probe, CookieJar.NO_COOKIES, and normalizeConversationChainKey.',
+    summary: 'JUnit 4 tests verifying direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, turn-count-independent >100-char + 2.5s completion, multi-turn post-prompt aggregation, >6,000-char .md attachment delegation, Test Connection probe, and normalizeConversationChainKey.',
     content: compressionServiceTestKt,
   },
   {

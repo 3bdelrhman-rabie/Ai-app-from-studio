@@ -331,7 +331,7 @@ class CompressionServiceTest {
             Verify on Android device.
         """.trimIndent()
 
-        // Does not complete before new assistant turn appears or when <= 120 chars
+        // Does not complete when latestAssistantText still matches initial baseline or when <= 100 chars
         val sameTurn = CompressionService.evaluateWebTabResponseCompletion(
             initialTurnCount = 1,
             currentTurnCount = 1,
@@ -339,7 +339,8 @@ class CompressionServiceTest {
             isStreaming = false,
             lastObservedLength = -1,
             lastLengthChangedAtMs = 1_000L,
-            nowMs = 2_000L
+            nowMs = 2_000L,
+            initialLastAssistantText = sampleReply
         )
         assertFalse(sameTurn.shouldReturnNow)
 
@@ -781,6 +782,144 @@ class CompressionServiceTest {
             listOf("topic-a", "topic-1700000001000", "topic-1700000002000"),
             sorted.map { it.topicId }
         )
+    }
+
+    @Test
+    fun directAssistantBubbleReaderHandlesAllProvidersAndRedirectWithoutTurnCountGate() {
+        val gptScript = CompressionService.buildDirectAssistantBubbleReaderScript(
+            ScraperProfile(
+                providerId = "chatgpt",
+                displayName = "ChatGPT",
+                hostPatterns = listOf("chatgpt.com"),
+                messageTurnSelector = "article",
+                userMessageSelector = "[data-message-author-role='user']",
+                assistantMessageSelector = "[data-message-author-role='assistant']",
+                codeBlockSelector = "pre code",
+                stripSelectors = listOf("button")
+            )
+        )
+        assertTrue(gptScript.contains("""[data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]"""))
+
+        val claudeScript = CompressionService.buildDirectAssistantBubbleReaderScript(
+            ScraperProfile(
+                providerId = "claude",
+                displayName = "Claude",
+                hostPatterns = listOf("claude.ai"),
+                messageTurnSelector = ".font-claude-message",
+                userMessageSelector = "[data-testid='user-message']",
+                assistantMessageSelector = ".font-claude-message",
+                codeBlockSelector = "pre code",
+                stripSelectors = listOf("button")
+            )
+        )
+        assertTrue(claudeScript.contains(".font-claude-message, .font-claude-response, [data-is-streaming]"))
+
+        val geminiScript = CompressionService.buildDirectAssistantBubbleReaderScript(
+            ScraperProfile(
+                providerId = "gemini",
+                displayName = "Gemini",
+                hostPatterns = listOf("gemini.google.com"),
+                messageTurnSelector = "model-response",
+                userMessageSelector = "user-query",
+                assistantMessageSelector = "model-response",
+                codeBlockSelector = "pre code",
+                stripSelectors = listOf("button")
+            )
+        )
+        assertTrue(geminiScript.contains("model-response message-content, model-response"))
+
+        val deepseekScript = CompressionService.buildDirectAssistantBubbleReaderScript(
+            ScraperProfile(
+                providerId = "deepseek",
+                displayName = "DeepSeek",
+                hostPatterns = listOf("chat.deepseek.com"),
+                messageTurnSelector = ".ds-markdown",
+                userMessageSelector = ".fbb737a4, .ds-message--user",
+                assistantMessageSelector = ".ds-markdown",
+                codeBlockSelector = "pre code",
+                stripSelectors = listOf("button")
+            )
+        )
+        assertTrue(deepseekScript.contains(".ds-markdown, .ds-message--assistant"))
+        assertTrue(deepseekScript.contains("'.fbb737a4'"))
+        assertTrue(deepseekScript.contains("trimmedPart !== '.fbb737a4'"))
+
+        val parsedQuoted = CompressionService.parseDirectAssistantBubblesResult(
+            "\"{\\\"bubbles\\\":[\\\"First block\\\",\\\"Second block\\\"],\\\"count\\\":2,\\\"usedFallback\\\":false}\""
+        )
+        assertEquals(listOf("First block", "Second block"), parsedQuoted.bubbles)
+        assertFalse(parsedQuoted.usedFallback)
+
+        val sentPrompt = CompressionService.buildWebTabSummarizerPrompt(
+            combinedInput = "## User\nHello\n\n---\n\n## Assistant\nWorld",
+            targetBudgetChars = 18_000
+        )
+
+        // Same-thread continuation ignores baseline bubbles and echoed prompt, joining all new bubbles
+        val sameThreadNew = CompressionService.extractNewAssistantTextFromBubbles(
+            bubbles = listOf("Old answer", sentPrompt, "New summary part 1", "New summary part 2"),
+            baselineBubbles = listOf("Old answer"),
+            sentPromptText = sentPrompt
+        )
+        assertEquals("New summary part 1\n\nNew summary part 2", sameThreadNew)
+
+        // While waiting on same thread (only baseline bubble present), returns ""
+        assertEquals(
+            "",
+            CompressionService.extractNewAssistantTextFromBubbles(
+                bubbles = listOf("Old answer"),
+                baselineBubbles = listOf("Old answer"),
+                sentPromptText = sentPrompt
+            )
+        )
+
+        // After SPA redirect (/ -> /c/<uuid>), returns new summary even if baseline had 1 greeting bubble
+        val reply105 = "Z".repeat(105)
+        val redirectNew = CompressionService.extractNewAssistantTextFromBubbles(
+            bubbles = listOf(reply105),
+            baselineBubbles = listOf("Old greeting"),
+            sentPromptText = sentPrompt
+        )
+        assertEquals(reply105, redirectNew)
+
+        // evaluateWebTabResponseCompletion accepts >100 chars after 2.5s without requiring currentTurnCount > initialTurnCount
+        val at100 = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 0,
+            latestAssistantText = "X".repeat(100),
+            isStreaming = false,
+            lastObservedLength = 100,
+            lastLengthChangedAtMs = 0L,
+            nowMs = 5_000L
+        )
+        assertFalse(at100.shouldReturnNow)
+
+        val poll101a = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 0,
+            latestAssistantText = reply105,
+            isStreaming = false,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 1_000L,
+            nowMs = 1_000L,
+            initialLastAssistantText = "",
+            sentPromptText = sentPrompt
+        )
+        assertFalse(poll101a.shouldReturnNow)
+
+        val poll101b = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 0,
+            latestAssistantText = reply105,
+            isStreaming = false,
+            lastObservedLength = poll101a.nextLastLength,
+            lastLengthChangedAtMs = poll101a.nextLastChangedAtMs,
+            nowMs = 3_500L,
+            initialLastAssistantText = "",
+            sentPromptText = sentPrompt
+        )
+        assertTrue(poll101b.shouldReturnNow)
+        assertEquals(reply105, poll101b.extractedReply)
     }
 }
 

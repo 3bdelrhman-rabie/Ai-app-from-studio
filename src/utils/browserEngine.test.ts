@@ -105,7 +105,9 @@ import {
   compressTranscriptWithSettings,
   estimateTokenCount,
   evaluateWebTabResponseCompletion,
+  extractDirectAssistantBubblesFromDomContainer,
   extractFinalTurnFromTranscript,
+  extractNewAssistantTextFromBubbles,
   formatWebTabDiagnosticSummary,
   hasFiveSectionHeadings,
   isEchoedSentPrompt,
@@ -5117,6 +5119,7 @@ test('Web-Tab AI summarizer keeps background WebView active, polls 1000ms with 2
     lastObservedLength: -1,
     lastLengthChangedAtMs: 0,
     nowMs: 1_000,
+    initialLastAssistantText: sampleBrief,
   });
   assert.equal(noNewTurn.shouldReturnNow, false);
 
@@ -5300,7 +5303,7 @@ test('Universal Web-Tab AI summarizer fix: View.VISIBLE host attachment, post-lo
   assert.ok(vmKt.includes('sentPromptText = effectivePromptText'));
   assert.ok(svcKt.includes('fun isEchoedSentPrompt('));
   assert.ok(svcKt.includes('fun formatWebTabDiagnosticSummary('));
-  assert.ok(svcKt.includes('minReplyChars: Int = 120'));
+  assert.ok(svcKt.includes('minReplyChars: Int = 100'));
   assert.ok(poolKt.includes('if (busySummarizingTabIds.contains(tabId))'));
   assert.ok(compTestKt.includes('webTabResponseCompletionRejectsEchoedPromptRecoversAfterNavigationResetAndFormatsDiagnostics'));
 
@@ -5804,42 +5807,42 @@ test('Web-Tab AI collects all post-prompt turns, requires >120 chars + 2.5s inac
   );
   assert.equal(baselineSliced, combined);
 
-  // 2. 120-char boundary check & 2.5s inactive-streaming window
-  const boundary120 = 'X'.repeat(120);
-  const at120 = evaluateWebTabResponseCompletion({
+  // 2. 100-char boundary check & 2.5s inactive-streaming window
+  const boundary100 = 'X'.repeat(100);
+  const at100 = evaluateWebTabResponseCompletion({
     initialTurnCount: 1,
     currentTurnCount: 2,
-    latestAssistantText: boundary120,
+    latestAssistantText: boundary100,
     isStreaming: false,
-    lastObservedLength: 120,
+    lastObservedLength: 100,
     lastLengthChangedAtMs: 0,
     nowMs: 5_000,
   });
-  assert.equal(at120.shouldReturnNow, false);
+  assert.equal(at100.shouldReturnNow, false);
 
-  const boundary121 = 'X'.repeat(121);
-  const at121Poll1 = evaluateWebTabResponseCompletion({
+  const boundary101 = 'X'.repeat(101);
+  const at101Poll1 = evaluateWebTabResponseCompletion({
     initialTurnCount: 1,
-    currentTurnCount: 2,
-    latestAssistantText: boundary121,
+    currentTurnCount: 0,
+    latestAssistantText: boundary101,
     isStreaming: false,
     lastObservedLength: -1,
     lastLengthChangedAtMs: 1_000,
     nowMs: 1_000,
   });
-  assert.equal(at121Poll1.shouldReturnNow, false);
+  assert.equal(at101Poll1.shouldReturnNow, false);
 
-  const at121Poll2 = evaluateWebTabResponseCompletion({
+  const at101Poll2 = evaluateWebTabResponseCompletion({
     initialTurnCount: 1,
-    currentTurnCount: 2,
-    latestAssistantText: boundary121,
+    currentTurnCount: 0,
+    latestAssistantText: boundary101,
     isStreaming: false,
-    lastObservedLength: at121Poll1.nextLastLength,
-    lastLengthChangedAtMs: at121Poll1.nextLastChangedAtMs,
+    lastObservedLength: at101Poll1.nextLastLength,
+    lastLengthChangedAtMs: at101Poll1.nextLastChangedAtMs,
     nowMs: 3_500,
   });
-  assert.equal(at121Poll2.shouldReturnNow, true);
-  assert.equal(at121Poll2.extractedReply, boundary121);
+  assert.equal(at101Poll2.shouldReturnNow, true);
+  assert.equal(at101Poll2.extractedReply, boundary101);
 
   // 3. Long transcripts > 6,000 chars request preferFileAttachment = true; short transcripts keep false
   let capturedOptions: { preferFileAttachment: boolean; fileName: string; fileAttachmentPromptText: string } | undefined;
@@ -5935,14 +5938,14 @@ test('Web-Tab AI collects all post-prompt turns, requires >120 chars + 2.5s inac
   assert.ok(svcKt.includes('const val WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME = "handoff_source_transcript.md"'));
   assert.ok(svcKt.includes('fun buildWebTabFileAttachmentPrompt('));
   assert.ok(svcKt.includes('baselineTurnCount: Int = 0'));
-  assert.ok(svcKt.includes('minReplyChars: Int = 120'));
+  assert.ok(svcKt.includes('minReplyChars: Int = 100'));
   assert.ok(svcKt.includes('val completed = !isStreaming && stableForMs >= stabilityWindowMs'));
   assert.ok(injKt.includes('fun buildHasCompatibleFileInputScript('));
   assert.ok(injKt.includes('fun parseHasCompatibleFileInputResult('));
   assert.ok(injKt.includes('val hasCompatibleFileInput: Boolean = false'));
   assert.ok(expKt.includes('fun writeTemporaryTranscriptFile('));
   assert.ok(vmKt.includes('pendingSummarizerTempMdPath'));
-  assert.ok(vmKt.includes('baselineTurnCount = initialTotalCount'));
+  assert.ok(vmKt.includes('baselineTurnCount = if (activeUrlNow == sumUrl) initialTotalCount else 0'));
   assert.ok(vmKt.includes('HandoffInjector.buildHasCompatibleFileInputScript(sumProfile)'));
   assert.ok(vmKt.includes('transcriptExporter.writeTemporaryTranscriptFile('));
   assert.ok(vmKt.includes('tempMdFile?.delete()'));
@@ -5956,6 +5959,308 @@ test('Web-Tab AI collects all post-prompt turns, requires >120 chars + 2.5s inac
   assert.ok(readApp('app/build.gradle.kts').includes('org.json:json:20240303'));
   assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
   assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+});
+
+test('Web-Tab AI direct assistant-bubble DOM reader extracts ChatGPT/Claude/Gemini/DeepSeek/generic replies and completes SPA redirects without turn-count gating', () => {
+  type DomNode = {
+    nodeType: number;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: DomNode[];
+    parent?: DomNode;
+    el?: Element;
+  };
+  const h = (tag: string, attrs: Record<string, string> = {}, children: Array<DomNode | string> = []): DomNode => {
+    const node: DomNode = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs,
+      childNodes: children.map((c) => (typeof c === 'string' ? { nodeType: 3, text: c, childNodes: [] } : c)),
+    };
+    node.childNodes.forEach((c) => {
+      c.parent = node;
+    });
+    return node;
+  };
+  const getTxt = (n: DomNode): string => (n.nodeType === 3 ? n.text ?? '' : n.childNodes.map(getTxt).join(''));
+  const matchesSingleSimple = (raw: DomNode, token: string): boolean => {
+    if (raw.nodeType !== 1) return false;
+    let rem = token.trim();
+    if (!rem) return false;
+    const tagMatch = rem.match(/^[a-z0-9-]+/i);
+    if (tagMatch) {
+      if ((raw.tagName ?? '').toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+      rem = rem.slice(tagMatch[0].length);
+    }
+    while (rem.length > 0) {
+      if (rem.startsWith('.')) {
+        const clsMatch = rem.match(/^\.([a-zA-Z0-9_-]+)/);
+        if (!clsMatch) return false;
+        const classes = (raw.attrs?.class ?? '').split(/\s+/);
+        if (!classes.includes(clsMatch[1])) return false;
+        rem = rem.slice(clsMatch[0].length);
+      } else if (rem.startsWith('[')) {
+        const attrMatch = rem.match(/^\[([^\]]+)\]/);
+        if (!attrMatch) return false;
+        const expr = attrMatch[1].trim();
+        rem = rem.slice(attrMatch[0].length);
+        const starEq = expr.match(/^([a-zA-Z0-9_-]+)\*=(['"])(.*?)\2(\s+i)?$/);
+        const exactEq = expr.match(/^([a-zA-Z0-9_-]+)=(['"])(.*?)\2$/);
+        if (starEq) {
+          const val = raw.attrs?.[starEq[1]] ?? '';
+          const needle = starEq[3];
+          const ok = starEq[4]
+            ? val.toLowerCase().includes(needle.toLowerCase())
+            : val.includes(needle);
+          if (!ok) return false;
+        } else if (exactEq) {
+          if ((raw.attrs?.[exactEq[1]] ?? null) !== exactEq[3]) return false;
+        } else {
+          if (!raw.attrs || !(expr in raw.attrs)) return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  const matchesSelector = (raw: DomNode, selectorList: string): boolean =>
+    raw.nodeType === 1 &&
+    selectorList
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .some((chain) => {
+        const parts = chain.split(/\s+(?![^\[]*\])/).filter(Boolean);
+        if (parts.length === 1) return matchesSingleSimple(raw, parts[0]);
+        if (!matchesSingleSimple(raw, parts[parts.length - 1])) return false;
+        let cur = raw.parent;
+        let idx = parts.length - 2;
+        while (cur && idx >= 0) {
+          if (matchesSingleSimple(cur, parts[idx])) idx -= 1;
+          cur = cur.parent;
+        }
+        return idx < 0;
+      });
+  const wrap = (raw: DomNode): Element => {
+    if (raw.el) return raw.el;
+    const api = {
+      get nodeType() { return raw.nodeType; },
+      get tagName() { return raw.tagName ?? ''; },
+      get className() { return raw.attrs?.class ?? ''; },
+      get isContentEditable() {
+        const ce = raw.attrs?.contenteditable;
+        return ce === 'true' || ce === 'plaintext-only';
+      },
+      get nodeValue() { return raw.text ?? ''; },
+      get textContent() { return getTxt(raw); },
+      get childNodes() { return raw.childNodes.map(wrap); },
+      get children() { return raw.childNodes.filter((c) => c.nodeType === 1).map(wrap); },
+      hasAttribute: (k: string) => Boolean(raw.attrs && k in raw.attrs),
+      getAttribute: (k: string) => raw.attrs?.[k] ?? null,
+      matches: (s: string) => matchesSelector(raw, s),
+      closest: (s: string) => {
+        let cur: DomNode | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelector(cur, s)) return wrap(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains: (other: Element) => {
+        let cur: DomNode | undefined = (other as unknown as { __raw: DomNode }).__raw;
+        while (cur) {
+          if (cur === raw) return true;
+          cur = cur.parent;
+        }
+        return false;
+      },
+      querySelector: (s: string) => api.querySelectorAll(s)[0] ?? null,
+      querySelectorAll: (s: string) => {
+        const out: Element[] = [];
+        const walk = (n: DomNode) => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (matchesSelector(ch, s)) out.push(wrap(ch));
+              walk(ch);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode: (deep?: boolean): Element => {
+        const cp = (n: DomNode): DomNode => {
+          const c: DomNode = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cp) : [],
+          };
+          c.childNodes.forEach((k) => { k.parent = c; });
+          return c;
+        };
+        return wrap(cp(raw));
+      },
+      remove: () => {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = api as unknown as Element;
+    return raw.el;
+  };
+
+  const scraperCfg = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+  const sentPrompt = buildWebTabSummarizerPrompt({
+    combinedInput: '## User\nCheck SPA redirect\n\n---\n\n## Assistant\nFound root cause.',
+    targetBudgetChars: 18_000,
+  });
+
+  // 1. ChatGPT: ignores user bubble & deduplicates outer role wrapper vs inner .markdown
+  const gptDom = h('main', {}, [
+    h('div', { 'data-message-author-role': 'user' }, [sentPrompt]),
+    h('div', { 'data-message-author-role': 'assistant' }, [
+      h('div', { class: 'markdown' }, [
+        h('h2', {}, ['1. Core Objective & Current Goal']),
+        h('p', {}, ['Read completed assistant reply directly after / -> /c/<uuid> route redirect without relying on turn counts.']),
+      ]),
+    ]),
+  ]);
+  const gptBubbles = extractDirectAssistantBubblesFromDomContainer({
+    container: wrap(gptDom),
+    profile: resolveScraperProfile(scraperCfg, 'chatgpt'),
+  });
+  assert.equal(gptBubbles.usedFallback, false);
+  assert.equal(gptBubbles.bubbles.length, 1);
+  assert.ok(gptBubbles.bubbles[0].includes('## 1. Core Objective & Current Goal'));
+
+  // 2. Claude: .font-claude-response / [data-is-streaming]
+  const claudeDom = h('main', {}, [
+    h('div', { 'data-testid': 'user-message' }, [sentPrompt]),
+    h('div', { class: 'font-claude-response', 'data-is-streaming': 'false' }, [
+      h('p', {}, ['Claude direct assistant summary text exceeding one hundred characters for reliable completion verification across turns.']),
+    ]),
+  ]);
+  const claudeBubbles = extractDirectAssistantBubblesFromDomContainer({
+    container: wrap(claudeDom),
+    profile: resolveScraperProfile(scraperCfg, 'claude'),
+  });
+  assert.equal(claudeBubbles.usedFallback, false);
+  assert.equal(claudeBubbles.bubbles.length, 1);
+
+  // 3. Gemini: model-response message-content ignoring model-thoughts & user-query
+  const geminiDom = h('main', {}, [
+    h('user-query', {}, [sentPrompt]),
+    h('model-response', {}, [
+      h('model-thoughts', {}, ['Internal Gemini scratchpad']),
+      h('message-content', {}, [h('p', {}, ['Gemini direct assistant summary text exceeding one hundred characters with zero scratchpad leakage cleanly extracted.'])]),
+    ]),
+  ]);
+  const geminiBubbles = extractDirectAssistantBubblesFromDomContainer({
+    container: wrap(geminiDom),
+    profile: resolveScraperProfile(scraperCfg, 'gemini'),
+  });
+  assert.equal(geminiBubbles.usedFallback, false);
+  assert.equal(geminiBubbles.bubbles.length, 1);
+  assert.equal(geminiBubbles.bubbles[0].includes('Internal Gemini scratchpad'), false);
+
+  // 4. DeepSeek: skips .ds-think-content, prefers .ds-markdown, and supports .fbb737a4 fallback cleanly
+  const dsDom = h('main', {}, [
+    h('div', { class: 'fbb737a4' }, [sentPrompt]),
+    h('div', { class: 'ds-think-content' }, [h('div', { class: 'ds-markdown' }, [h('p', {}, ['Hidden DeepThink'])] )]),
+    h('div', { class: 'ds-markdown' }, [h('p', {}, ['DeepSeek direct visible summary cleanly bypassing thinking blocks and matching all 5 handoff brief requirements.'])]),
+  ]);
+  const dsBubbles = extractDirectAssistantBubblesFromDomContainer({
+    container: wrap(dsDom),
+    profile: resolveScraperProfile(scraperCfg, 'deepseek'),
+  });
+  assert.equal(dsBubbles.usedFallback, false);
+  assert.equal(dsBubbles.bubbles.length, 1);
+  assert.equal(dsBubbles.bubbles[0].includes('Hidden DeepThink'), false);
+
+  const dsFallbackDom = h('main', {}, [
+    h('div', { class: 'fbb737a4' }, [sentPrompt]),
+    h('div', { class: 'fbb737a4' }, ['DeepSeek fallback bubble reply when .ds-markdown is absent, longer than 100 chars and verified cleanly without prompt echo.']),
+  ]);
+  const dsFallbackBubbles = extractDirectAssistantBubblesFromDomContainer({
+    container: wrap(dsFallbackDom),
+    profile: resolveScraperProfile(scraperCfg, 'deepseek'),
+  });
+  const dsFallbackFiltered = extractNewAssistantTextFromBubbles({
+    bubbles: dsFallbackBubbles.bubbles,
+    sentPromptText: sentPrompt,
+  });
+  assert.ok(dsFallbackFiltered.startsWith('DeepSeek fallback bubble reply'));
+
+  // 5. Generic fallback container
+  const genericDom = h('main', {}, [
+    h('div', { 'data-testid': 'chat-response-1' }, [
+      'Generic fallback assistant summary text longer than 100 chars from unknown/updated web UI DOM structure.',
+    ]),
+  ]);
+  const genericBubbles = extractDirectAssistantBubblesFromDomContainer({
+    container: wrap(genericDom),
+    profile: { providerId: 'custom' as never, displayName: 'Custom', hostPatterns: [], messageTurnSelector: '', userMessageSelector: '', assistantMessageSelector: '', codeBlockSelector: 'pre code', stripSelectors: [], inputSelectors: [], fileInputSelector: null, quotaTriggers: DEFAULT_QUOTA_TRIGGERS },
+  });
+  assert.equal(genericBubbles.usedFallback, true);
+  assert.equal(genericBubbles.bubbles.length, 1);
+
+  // 6. Redirect (/ -> /c/<uuid>) with initialTurnCount: 1 and currentTurnCount: 0 still completes after 2.5s!
+  const redirectText = extractNewAssistantTextFromBubbles({
+    bubbles: gptBubbles.bubbles,
+    baselineBubbles: ['Welcome greeting on home screen'],
+    sentPromptText: sentPrompt,
+  });
+  assert.ok(redirectText.length > 100);
+  const poll1 = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 0,
+    latestAssistantText: redirectText,
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 1_000,
+    nowMs: 1_000,
+    initialLastAssistantText: 'Welcome greeting on home screen',
+    sentPromptText: sentPrompt,
+  });
+  assert.equal(poll1.shouldReturnNow, false);
+  const poll2 = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 0,
+    latestAssistantText: redirectText,
+    isStreaming: false,
+    lastObservedLength: poll1.nextLastLength,
+    lastLengthChangedAtMs: poll1.nextLastChangedAtMs,
+    nowMs: 3_500,
+    initialLastAssistantText: 'Welcome greeting on home screen',
+    sentPromptText: sentPrompt,
+  });
+  assert.equal(poll2.shouldReturnNow, true);
+  assert.equal(poll2.extractedReply, redirectText);
+
+  // 7. Kotlin sync checks
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const svcKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+
+  assert.ok(svcKt.includes('fun buildDirectAssistantBubbleReaderScript('));
+  assert.ok(svcKt.includes('fun parseDirectAssistantBubblesResult('));
+  assert.ok(svcKt.includes('fun extractNewAssistantTextFromBubbles('));
+  assert.ok(svcKt.includes('minReplyChars: Int = 100'));
+  assert.ok(vmKt.includes('CompressionService.buildDirectAssistantBubbleReaderScript('));
+  assert.ok(vmKt.includes('CompressionService.parseDirectAssistantBubblesResult('));
+  assert.ok(vmKt.includes('CompressionService.extractNewAssistantTextFromBubbles('));
+  assert.ok(vmKt.includes('minReplyChars = 100'));
+  assert.ok(compTestKt.includes('directAssistantBubbleReaderHandlesAllProvidersAndRedirectWithoutTurnCountGate'));
 });
 
 

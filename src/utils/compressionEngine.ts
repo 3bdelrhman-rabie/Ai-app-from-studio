@@ -1,4 +1,5 @@
 import { isLoopbackHost, normalizeConversationChainKey, type AiPresetId } from './browserEngine';
+import type { ScraperProfile } from './transcriptExtractor';
 
 export { isLoopbackHost, normalizeConversationChainKey };
 
@@ -812,6 +813,248 @@ export function formatWebTabDiagnosticSummary(params: {
   return `Target tab: ${targetTabLabel} | Initial turns: ${initialTurns} | Detected turns: ${detectedTurns} | Last turn chars: ${lastTurnChars} | Streaming active: ${streamingActive} | Matches sent prompt: ${matchesSentPrompt}`;
 }
 
+export interface DirectAssistantBubblesResult {
+  bubbles: string[];
+  usedFallback: boolean;
+}
+
+function queryDeepAll(rootContainer: Element, selector: string): Element[] {
+  if (!selector || !selector.trim()) return [];
+  const roots: Array<ParentNode & { querySelectorAll?: (s: string) => Iterable<Element> | ArrayLike<Element> }> = [];
+  const pushRoot = (r: ParentNode | null | undefined) => {
+    if (!r || roots.includes(r)) return;
+    roots.push(r);
+    let all: ArrayLike<Element> = [];
+    try {
+      all = (r as Element).querySelectorAll ? (r as Element).querySelectorAll('*') : [];
+    } catch {
+      all = [];
+    }
+    for (let i = 0; i < all.length; i += 1) {
+      const node = all[i] as Element & { shadowRoot?: ShadowRoot | null; contentDocument?: Document | null };
+      if (node.shadowRoot) pushRoot(node.shadowRoot);
+      if (node.tagName && node.tagName.toLowerCase() === 'iframe') {
+        try {
+          if (node.contentDocument) pushRoot(node.contentDocument);
+        } catch {
+          // Ignore cross-origin iframe
+        }
+      }
+    }
+  };
+  pushRoot(rootContainer);
+
+  const found: Element[] = [];
+  for (const r of roots) {
+    try {
+      const list = r.querySelectorAll ? r.querySelectorAll(selector) : [];
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (!found.includes(item)) found.push(item);
+      }
+    } catch {
+      // Ignore invalid selector in mock/non-standard DOM
+    }
+  }
+  return found;
+}
+
+function isExcludedAssistantBubbleNode(el: Element | null | undefined, userSel = ''): boolean {
+  if (!el || el.nodeType !== 1) return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  let excludeSel =
+    "textarea, [contenteditable='true'], [contenteditable='plaintext-only'], form, nav, header, footer, aside, .ds-think-content, .ds-thinking, model-thoughts, [aria-hidden='true'], [hidden], [inert], [data-message-author-role='user'], [data-turn='user'], [data-testid='user-message'], user-query, .user-query-container, .ds-message--user";
+  if (userSel && userSel.trim()) {
+    const filteredParts = userSel
+      .split(',')
+      .map((p) => p.trim())
+      .filter((p) => Boolean(p) && p !== '.fbb737a4');
+    if (filteredParts.length > 0) {
+      excludeSel += `, ${filteredParts.join(', ')}`;
+    }
+  }
+  try {
+    if (typeof el.matches === 'function' && el.matches(excludeSel)) return true;
+    if (typeof el.closest === 'function' && el.closest(excludeSel)) return true;
+  } catch {
+    // Ignore unsupported selector syntax in lightweight test DOM
+  }
+  return false;
+}
+
+function extractCleanMarkdownFromBubble(el: Element): string {
+  if (!el) return '';
+  let clone: Element = el;
+  try {
+    if (typeof el.cloneNode === 'function') {
+      clone = el.cloneNode(true) as Element;
+    }
+  } catch {
+    clone = el;
+  }
+  if (clone && typeof clone.querySelectorAll === 'function') {
+    const junkSel =
+      "button, style, script, noscript, .sr-only, [aria-hidden='true'], [hidden], .ds-think-content, .ds-thinking, .ds-think-header, [class*='think-content'], .ds-search-result, .ds-search-content, .ds-markdown-cite, model-thoughts, .code-block-decoration, .md-code-block-banner-wrap, .md-code-block-footer, [data-testid*='copy'], [data-testid*='action']";
+    try {
+      const junk = clone.querySelectorAll(junkSel);
+      for (let j = 0; j < junk.length; j += 1) {
+        const node = junk[j] as Element & { remove?: () => void };
+        if (node && typeof node.remove === 'function') node.remove();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  const walk = (node: Node | null | undefined): string => {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.nodeValue || (node as unknown as { textContent?: string }).textContent || '';
+    if (node.nodeType !== 1) return '';
+    const elem = node as Element;
+    const tag = (elem.tagName || '').toLowerCase();
+    if (tag === 'br') return '\n';
+    if (tag === 'pre') {
+      const codeEl = typeof elem.querySelector === 'function' ? elem.querySelector('code') || elem : elem;
+      const cls = `${codeEl.className || ''} ${elem.className || ''}`;
+      const langMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+      const lang = langMatch ? langMatch[1] : '';
+      const rawCode = (codeEl.textContent || '').replace(/^\n+|\n+$/g, '');
+      if (!rawCode) return '';
+      const runs = rawCode.match(/`{3,}/g) || [];
+      const maxRun = runs.reduce((m, r) => Math.max(m, r.length), 2);
+      const fence = '`'.repeat(maxRun + 1);
+      return `\n\n${fence}${lang}\n${rawCode}\n${fence}\n\n`;
+    }
+    let childrenOut = '';
+    const kids = elem.childNodes || [];
+    for (let k = 0; k < kids.length; k += 1) {
+      childrenOut += walk(kids[k]);
+    }
+    if (/^h[1-6]$/.test(tag)) {
+      const lvl = Number.parseInt(tag.charAt(1), 10) || 2;
+      const headingText = childrenOut.trim();
+      if (!headingText) return '';
+      const prefix = headingText.startsWith('#') ? '' : `${'#'.repeat(lvl)} `;
+      return `\n\n${prefix}${headingText}\n\n`;
+    }
+    if (tag === 'li') {
+      const liText = childrenOut.trim();
+      return liText ? `- ${liText}\n` : '';
+    }
+    if (tag === 'p' || tag === 'blockquote' || tag === 'tr') {
+      return `\n\n${childrenOut.trim()}\n\n`;
+    }
+    if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'ul' || tag === 'ol') {
+      return `\n${childrenOut}\n`;
+    }
+    return childrenOut;
+  };
+
+  let serialized = walk(clone).replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!serialized && typeof clone.textContent === 'string') {
+    serialized = clone.textContent.trim();
+  }
+  return serialized;
+}
+
+export function extractDirectAssistantBubblesFromDomContainer(params: {
+  container: Element;
+  profile?: Partial<ScraperProfile> | null;
+}): DirectAssistantBubblesResult {
+  const { container, profile } = params;
+  const providerId = (profile?.providerId ?? '').toLowerCase();
+  const customAssistantSel = profile?.assistantMessageSelector ?? '';
+  const customUserSel = profile?.userMessageSelector ?? '';
+
+  const collectBubbleTexts = (selectorList: string[]): string[] => {
+    const rawMatches: Element[] = [];
+    for (const sel of selectorList) {
+      const nodes = queryDeepAll(container, sel);
+      for (const n of nodes) {
+        if (!rawMatches.includes(n) && !isExcludedAssistantBubbleNode(n, customUserSel)) {
+          rawMatches.push(n);
+        }
+      }
+    }
+    const pruned: Element[] = [];
+    for (let a = 0; a < rawMatches.length; a += 1) {
+      const cand = rawMatches[a];
+      let hasChildCand = false;
+      for (let b = 0; b < rawMatches.length; b += 1) {
+        if (a !== b && typeof cand.contains === 'function' && cand.contains(rawMatches[b])) {
+          hasChildCand = true;
+          break;
+        }
+      }
+      if (!hasChildCand) pruned.push(cand);
+    }
+    const texts: string[] = [];
+    for (const node of pruned) {
+      const txt = extractCleanMarkdownFromBubble(node).trim();
+      if (txt.length > 0) texts.push(txt);
+    }
+    return texts;
+  };
+
+  let providerSelectors: string[] = [];
+  if (providerId === 'chatgpt') {
+    providerSelectors = ['[data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]'];
+  } else if (providerId === 'claude') {
+    providerSelectors = ['.font-claude-message, .font-claude-response, [data-is-streaming]'];
+  } else if (providerId === 'gemini') {
+    providerSelectors = ['model-response message-content, model-response'];
+  } else if (providerId === 'deepseek') {
+    providerSelectors = ['.ds-markdown, .ds-message--assistant', '.fbb737a4'];
+  }
+  if (customAssistantSel && !providerSelectors.includes(customAssistantSel)) {
+    providerSelectors.push(customAssistantSel);
+  }
+
+  let bubbles: string[] = [];
+  for (const sel of providerSelectors) {
+    bubbles = collectBubbleTexts([sel]);
+    if (bubbles.length > 0) break;
+  }
+
+  let usedFallback = false;
+  if (bubbles.length === 0) {
+    usedFallback = true;
+    bubbles = collectBubbleTexts([
+      '[data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"], .font-claude-message, [data-is-streaming], model-response message-content, model-response, .ds-markdown',
+      '[data-turn="assistant"], [data-testid*="assistant" i], [data-testid*="response" i], [class*="assistant" i], [class*="model-response" i], article',
+    ]);
+  }
+  return { bubbles, usedFallback };
+}
+
+export function extractNewAssistantTextFromBubbles(params: {
+  bubbles: string[];
+  baselineBubbles?: string[];
+  sentPromptText?: string;
+}): string {
+  const { bubbles, baselineBubbles = [], sentPromptText = '' } = params;
+  const hasPrompt = Boolean(sentPromptText.trim());
+  const cleanedBubbles = bubbles
+    .map((b) => b.trim())
+    .filter((b) => b.length > 0 && (!hasPrompt || !isEchoedSentPrompt(b, sentPromptText)));
+  if (cleanedBubbles.length === 0) return '';
+
+  const cleanedBaseline = baselineBubbles
+    .map((b) => b.trim())
+    .filter((b) => b.length > 0 && (!hasPrompt || !isEchoedSentPrompt(b, sentPromptText)));
+
+  const hasExactBaselinePrefix =
+    cleanedBaseline.length > 0 &&
+    cleanedBubbles.length >= cleanedBaseline.length &&
+    cleanedBaseline.every((base, idx) => cleanedBubbles[idx] === base);
+
+  const newBubbles = hasExactBaselinePrefix
+    ? cleanedBubbles.slice(cleanedBaseline.length)
+    : cleanedBubbles;
+
+  return newBubbles.join('\n\n').trim();
+}
+
 export function evaluateWebTabResponseCompletion(params: {
   initialTurnCount: number;
   currentTurnCount: number;
@@ -826,14 +1069,12 @@ export function evaluateWebTabResponseCompletion(params: {
   sentPromptText?: string;
 }): WebTabPollEvaluation {
   const {
-    initialTurnCount,
-    currentTurnCount,
     latestAssistantText,
     isStreaming,
     lastObservedLength,
     lastLengthChangedAtMs,
     nowMs,
-    minReplyChars = 120,
+    minReplyChars = 100,
     stabilityWindowMs = 2_500,
     initialLastAssistantText = '',
     sentPromptText = '',
@@ -842,15 +1083,15 @@ export function evaluateWebTabResponseCompletion(params: {
   const currentLength = trimmed.length;
   const matchesSentPrompt = isEchoedSentPrompt(trimmed, sentPromptText);
   const initialTrimmed = initialLastAssistantText.trim();
-  const hasNewOrChangedTurn =
-    currentTurnCount > initialTurnCount ||
-    (currentTurnCount > 0 && initialTrimmed.length > 0 && trimmed !== initialTrimmed) ||
-    (currentTurnCount > 0 &&
-      initialTurnCount > currentTurnCount &&
-      trimmed.length > 0 &&
-      (initialTrimmed.length === 0 || trimmed !== initialTrimmed));
+  const isUnchangedBaselineReply =
+    initialTrimmed.length > 0 && trimmed === initialTrimmed;
 
-  if (!hasNewOrChangedTurn || matchesSentPrompt || currentLength <= minReplyChars) {
+  if (
+    trimmed.length === 0 ||
+    isUnchangedBaselineReply ||
+    matchesSentPrompt ||
+    currentLength <= minReplyChars
+  ) {
     return {
       shouldReturnNow: false,
       nextLastLength: -1,

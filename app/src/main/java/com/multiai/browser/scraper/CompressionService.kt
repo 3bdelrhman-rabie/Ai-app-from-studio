@@ -1171,6 +1171,257 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             val matchesSentPrompt: Boolean = false
         )
 
+        data class DirectAssistantBubblesResult(
+            val bubbles: List<String>,
+            val usedFallback: Boolean = false
+        )
+
+        fun buildDirectAssistantBubbleReaderScript(profile: ScraperProfile): String {
+            val providerIdJson = JSONObject.quote(profile.providerId.lowercase())
+            val customAssistantSelJson = JSONObject.quote(profile.assistantMessageSelector)
+            val customUserSelJson = JSONObject.quote(profile.userMessageSelector)
+            return """
+                (function() {
+                  function collectRoots(root, out) {
+                    if (!root || out.indexOf(root) !== -1) return;
+                    out.push(root);
+                    var els = [];
+                    try { els = root.querySelectorAll ? root.querySelectorAll('*') : []; } catch (_) {}
+                    for (var i = 0; i < els.length; i++) {
+                      var node = els[i];
+                      if (node.shadowRoot) collectRoots(node.shadowRoot, out);
+                      if (node.tagName && node.tagName.toLowerCase() === 'iframe') {
+                        try {
+                          if (node.contentDocument) collectRoots(node.contentDocument, out);
+                        } catch (_) {}
+                      }
+                    }
+                  }
+                  function queryAllDeep(selector) {
+                    if (!selector || !String(selector).trim()) return [];
+                    var roots = [];
+                    collectRoots(document, roots);
+                    var found = [];
+                    for (var r = 0; r < roots.length; r++) {
+                      try {
+                        var list = roots[r].querySelectorAll(selector);
+                        for (var i = 0; i < list.length; i++) {
+                          if (found.indexOf(list[i]) === -1) found.push(list[i]);
+                        }
+                      } catch (_) {}
+                    }
+                    return found;
+                  }
+                  function isExcludedNode(el, userSel) {
+                    if (!el || el.nodeType !== 1) return true;
+                    if (el.isContentEditable) return true;
+                    var excludeSel = "textarea, [contenteditable='true'], [contenteditable='plaintext-only'], form, nav, header, footer, aside, .ds-think-content, .ds-thinking, model-thoughts, [aria-hidden='true'], [hidden], [inert], [data-message-author-role='user'], [data-turn='user'], [data-testid='user-message'], user-query, .user-query-container, .ds-message--user";
+                    if (userSel && String(userSel).trim()) {
+                      var parts = String(userSel).split(',');
+                      var filteredParts = [];
+                      for (var p = 0; p < parts.length; p++) {
+                        var trimmedPart = parts[p].trim();
+                        if (trimmedPart && trimmedPart !== '.fbb737a4') filteredParts.push(trimmedPart);
+                      }
+                      if (filteredParts.length > 0) excludeSel += ', ' + filteredParts.join(', ');
+                    }
+                    try {
+                      if (el.matches && el.matches(excludeSel)) return true;
+                      if (el.closest && el.closest(excludeSel)) return true;
+                    } catch (_) {}
+                    return false;
+                  }
+                  function extractCleanMarkdown(el) {
+                    if (!el) return '';
+                    var clone;
+                    try { clone = el.cloneNode(true); } catch (_) { clone = el; }
+                    if (clone && clone.querySelectorAll) {
+                      var junkSel = "button, style, script, noscript, .sr-only, [aria-hidden='true'], [hidden], .ds-think-content, .ds-thinking, .ds-think-header, [class*='think-content'], .ds-search-result, .ds-search-content, .ds-markdown-cite, model-thoughts, .code-block-decoration, .md-code-block-banner-wrap, .md-code-block-footer, [data-testid*='copy'], [data-testid*='action']";
+                      try {
+                        var junk = clone.querySelectorAll(junkSel);
+                        for (var j = 0; j < junk.length; j++) {
+                          if (junk[j] && junk[j].remove) junk[j].remove();
+                        }
+                      } catch (_) {}
+                    }
+                    function walk(node) {
+                      if (!node) return '';
+                      if (node.nodeType === 3) return node.nodeValue || '';
+                      if (node.nodeType !== 1) return '';
+                      var tag = (node.tagName || '').toLowerCase();
+                      if (tag === 'br') return '\n';
+                      if (tag === 'pre') {
+                        var codeEl = node.querySelector ? (node.querySelector('code') || node) : node;
+                        var cls = (codeEl.className || '') + ' ' + (node.className || '');
+                        var langMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+                        var lang = langMatch ? langMatch[1] : '';
+                        var rawCode = (codeEl.textContent || '').replace(/^\n+|\n+$/g, '');
+                        if (!rawCode) return '';
+                        var runs = rawCode.match(/`{3,}/g) || [];
+                        var maxRun = 2;
+                        for (var ri = 0; ri < runs.length; ri++) {
+                          if (runs[ri].length > maxRun) maxRun = runs[ri].length;
+                        }
+                        var fence = '`'.repeat(maxRun + 1);
+                        return '\n\n' + fence + lang + '\n' + rawCode + '\n' + fence + '\n\n';
+                      }
+                      var childrenOut = '';
+                      var kids = node.childNodes || [];
+                      for (var k = 0; k < kids.length; k++) {
+                        childrenOut += walk(kids[k]);
+                      }
+                      if (/^h[1-6]$/.test(tag)) {
+                        var lvl = parseInt(tag.charAt(1), 10) || 2;
+                        var headingText = childrenOut.trim();
+                        if (!headingText) return '';
+                        var prefix = headingText.charAt(0) === '#' ? '' : ('#'.repeat(lvl) + ' ');
+                        return '\n\n' + prefix + headingText + '\n\n';
+                      }
+                      if (tag === 'li') {
+                        var liText = childrenOut.trim();
+                        return liText ? ('- ' + liText + '\n') : '';
+                      }
+                      if (tag === 'p' || tag === 'blockquote' || tag === 'tr') {
+                        return '\n\n' + childrenOut.trim() + '\n\n';
+                      }
+                      if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'ul' || tag === 'ol') {
+                        return '\n' + childrenOut + '\n';
+                      }
+                      return childrenOut;
+                    }
+                    var serialized = walk(clone).replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+                    if (!serialized && typeof clone.textContent === 'string') {
+                      serialized = clone.textContent.trim();
+                    }
+                    return serialized;
+                  }
+                  function collectBubbleTexts(selectorList, userSel) {
+                    var rawMatches = [];
+                    for (var s = 0; s < selectorList.length; s++) {
+                      var nodes = queryAllDeep(selectorList[s]);
+                      for (var i = 0; i < nodes.length; i++) {
+                        var n = nodes[i];
+                        if (rawMatches.indexOf(n) === -1 && !isExcludedNode(n, userSel)) {
+                          rawMatches.push(n);
+                        }
+                      }
+                    }
+                    // Keep leaf-most matches so outer role/wrapper nodes do not duplicate inner .markdown/message-content
+                    var pruned = [];
+                    for (var a = 0; a < rawMatches.length; a++) {
+                      var cand = rawMatches[a];
+                      var hasChildCand = false;
+                      for (var b = 0; b < rawMatches.length; b++) {
+                        if (a !== b && cand.contains && cand.contains(rawMatches[b])) {
+                          hasChildCand = true;
+                          break;
+                        }
+                      }
+                      if (!hasChildCand) pruned.push(cand);
+                    }
+                    var texts = [];
+                    for (var t = 0; t < pruned.length; t++) {
+                      var txt = extractCleanMarkdown(pruned[t]);
+                      if (txt && txt.trim().length > 0) texts.push(txt.trim());
+                    }
+                    return texts;
+                  }
+
+                  var providerId = $providerIdJson;
+                  var customAssistantSel = $customAssistantSelJson;
+                  var customUserSel = $customUserSelJson;
+                  var providerSelectors = [];
+                  if (providerId === 'chatgpt') {
+                    providerSelectors = ['[data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]'];
+                  } else if (providerId === 'claude') {
+                    providerSelectors = ['.font-claude-message, .font-claude-response, [data-is-streaming]'];
+                  } else if (providerId === 'gemini') {
+                    providerSelectors = ['model-response message-content, model-response'];
+                  } else if (providerId === 'deepseek') {
+                    providerSelectors = ['.ds-markdown, .ds-message--assistant', '.fbb737a4'];
+                  }
+                  if (customAssistantSel && providerSelectors.indexOf(customAssistantSel) === -1) {
+                    providerSelectors.push(customAssistantSel);
+                  }
+
+                  var bubbles = [];
+                  for (var pi = 0; pi < providerSelectors.length; pi++) {
+                    bubbles = collectBubbleTexts([providerSelectors[pi]], customUserSel);
+                    if (bubbles.length > 0) break;
+                  }
+                  var usedFallback = false;
+                  if (bubbles.length === 0) {
+                    usedFallback = true;
+                    bubbles = collectBubbleTexts([
+                      '[data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"], .font-claude-message, [data-is-streaming], model-response message-content, model-response, .ds-markdown',
+                      '[data-turn="assistant"], [data-testid*="assistant" i], [data-testid*="response" i], [class*="assistant" i], [class*="model-response" i], article'
+                    ], customUserSel);
+                  }
+                  return JSON.stringify({
+                    bubbles: bubbles,
+                    count: bubbles.length,
+                    usedFallback: usedFallback
+                  });
+                })();
+            """.trimIndent()
+        }
+
+        fun parseDirectAssistantBubblesResult(rawEvalResult: String?): DirectAssistantBubblesResult {
+            val trimmed = rawEvalResult?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed == "null") {
+                return DirectAssistantBubblesResult(bubbles = emptyList(), usedFallback = false)
+            }
+            return try {
+                val unwrapped = if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                    org.json.JSONTokener(trimmed).nextValue()?.toString() ?: trimmed
+                } else {
+                    trimmed
+                }
+                val obj = JSONObject(unwrapped)
+                val arr = obj.optJSONArray("bubbles")
+                val list = mutableListOf<String>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optString(i)?.trim().orEmpty()
+                        if (item.isNotEmpty()) list += item
+                    }
+                }
+                DirectAssistantBubblesResult(
+                    bubbles = list,
+                    usedFallback = obj.optBoolean("usedFallback", false)
+                )
+            } catch (_: Exception) {
+                DirectAssistantBubblesResult(bubbles = emptyList(), usedFallback = false)
+            }
+        }
+
+        fun extractNewAssistantTextFromBubbles(
+            bubbles: List<String>,
+            baselineBubbles: List<String> = emptyList(),
+            sentPromptText: String = ""
+        ): String {
+            val hasPrompt = sentPromptText.isNotBlank()
+            val cleanedBubbles = bubbles
+                .map { it.trim() }
+                .filter { b -> b.isNotEmpty() && (!hasPrompt || !isEchoedSentPrompt(b, sentPromptText)) }
+            if (cleanedBubbles.isEmpty()) return ""
+
+            val cleanedBaseline = baselineBubbles
+                .map { it.trim() }
+                .filter { b -> b.isNotEmpty() && (!hasPrompt || !isEchoedSentPrompt(b, sentPromptText)) }
+
+            val newBubbles = if (
+                cleanedBaseline.isNotEmpty() &&
+                cleanedBubbles.size >= cleanedBaseline.size &&
+                cleanedBubbles.take(cleanedBaseline.size) == cleanedBaseline
+            ) {
+                cleanedBubbles.drop(cleanedBaseline.size)
+            } else {
+                cleanedBubbles
+            }
+            return newBubbles.joinToString("\n\n").trim()
+        }
+
         fun isEchoedSentPrompt(candidateText: String, sentPromptText: String): Boolean {
             val strippedCandidate = candidateText
                 .replace(Regex("(?im)^\\s*-\\s*Attachment:\\s*[^\\n]+\\s*$"), " ")
@@ -1203,14 +1454,14 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
         }
 
         fun evaluateWebTabResponseCompletion(
-            initialTurnCount: Int,
-            currentTurnCount: Int,
+            @Suppress("UNUSED_PARAMETER") initialTurnCount: Int,
+            @Suppress("UNUSED_PARAMETER") currentTurnCount: Int,
             latestAssistantText: String,
             isStreaming: Boolean,
             lastObservedLength: Int,
             lastLengthChangedAtMs: Long,
             nowMs: Long,
-            minReplyChars: Int = 120,
+            minReplyChars: Int = 100,
             stabilityWindowMs: Long = 2_500L,
             initialLastAssistantText: String = "",
             sentPromptText: String = ""
@@ -1219,11 +1470,8 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             val currentLength = trimmed.length
             val matchesSentPrompt = isEchoedSentPrompt(trimmed, sentPromptText)
             val initialTrimmed = initialLastAssistantText.trim()
-            val hasNewOrChangedTurn = currentTurnCount > initialTurnCount ||
-                (currentTurnCount > 0 && initialTrimmed.isNotEmpty() && trimmed != initialTrimmed) ||
-                (currentTurnCount > 0 && initialTurnCount > currentTurnCount && trimmed.isNotEmpty() &&
-                    (initialTrimmed.isEmpty() || trimmed != initialTrimmed))
-            if (!hasNewOrChangedTurn || matchesSentPrompt || currentLength <= minReplyChars) {
+            val isUnchangedBaselineReply = initialTrimmed.isNotEmpty() && trimmed == initialTrimmed
+            if (trimmed.isEmpty() || isUnchangedBaselineReply || matchesSentPrompt || currentLength <= minReplyChars) {
                 return WebTabPollEvaluation(
                     shouldReturnNow = false,
                     nextLastLength = -1,

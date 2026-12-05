@@ -1900,6 +1900,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 providerId = sumTab.preset.id,
                 currentUrl = sumUrl
             )
+            val directBubbleScript = CompressionService.buildDirectAssistantBubbleReaderScript(sumProfile)
+            val baselineBubbleRaw = webViewPool.evaluateJavascriptAsync(sumTab.tabId, directBubbleScript)
+            val baselineBubbleResult = CompressionService.parseDirectAssistantBubblesResult(baselineBubbleRaw)
             val extractionScript = TranscriptExtractor.buildExtractionScript(sumProfile)
             val baselineRaw = webViewPool.evaluateJavascriptAsync(sumTab.tabId, extractionScript)
             val baselineTranscript = withContext(Dispatchers.Default) {
@@ -1911,11 +1914,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     fallbackTitle = sumTab.title
                 )
             }
-            val initialAssistantCount = baselineTranscript.messages.count {
+            val initialTranscriptAssistantCount = baselineTranscript.messages.count {
                 it.role.equals("assistant", ignoreCase = true)
             }
+            val initialAssistantCount = maxOf(baselineBubbleResult.bubbles.size, initialTranscriptAssistantCount)
             val initialTotalCount = baselineTranscript.messages.size
-            val initialLastAssistantText = CompressionService.extractFinalTurnFromTranscript(baselineTranscript)
+            val initialBubbleText = CompressionService.extractNewAssistantTextFromBubbles(
+                bubbles = baselineBubbleResult.bubbles
+            )
+            val initialLastAssistantText = initialBubbleText.ifBlank {
+                CompressionService.extractFinalTurnFromTranscript(baselineTranscript)
+            }
 
             var effectivePromptText = inlinePromptText
             var usedFileAttachment = false
@@ -2004,10 +2013,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         scraperConfigRepository.getProfile(sumTab.preset.id, activeUrlNow)
                     }
-                    val pollExtractionScript = if (activeProfileNow.providerId == sumProfile.providerId) {
-                        extractionScript
+                    val pollDirectBubbleScript = if (activeProfileNow.providerId == sumProfile.providerId) {
+                        directBubbleScript
                     } else {
-                        TranscriptExtractor.buildExtractionScript(activeProfileNow)
+                        CompressionService.buildDirectAssistantBubbleReaderScript(activeProfileNow)
                     }
 
                     val streamingEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, streamingScript)
@@ -2015,35 +2024,57 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         parseEvalJsonObject(it)?.optBoolean("streaming", false)
                     } == true
 
-                    val turnEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, pollExtractionScript)
-                    val extractedTranscript = withContext(Dispatchers.Default) {
-                        TranscriptExtractor.parseEvaluateJavascriptResult(
-                            rawEvalResult = turnEval,
-                            providerId = sumTab.preset.id,
-                            providerLabel = sumTab.customLabel,
-                            fallbackUrl = activeUrlNow,
-                            fallbackTitle = sumTab.title
-                        )
-                    }
-                    val assistantTurns = extractedTranscript.messages.filter {
-                        it.role.equals("assistant", ignoreCase = true)
-                    }
-                    val latestTurnText = CompressionService.extractFinalTurnFromTranscript(
-                        transcript = extractedTranscript,
-                        sentPromptText = effectivePromptText,
-                        baselineTurnCount = initialTotalCount
+                    val bubbleEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, pollDirectBubbleScript)
+                    val bubbleResult = CompressionService.parseDirectAssistantBubblesResult(bubbleEval)
+                    val directCombinedText = CompressionService.extractNewAssistantTextFromBubbles(
+                        bubbles = bubbleResult.bubbles,
+                        baselineBubbles = baselineBubbleResult.bubbles,
+                        sentPromptText = effectivePromptText
                     )
-                    val useTotalFallback = assistantTurns.isEmpty() &&
-                        (extractedTranscript.usedHeuristicFallback || extractedTranscript.messages.size > 1)
-                    val currentTurnCount = if (useTotalFallback) {
-                        extractedTranscript.messages.size
-                    } else {
-                        assistantTurns.size
-                    }
-                    effectiveInitialTurnCount = if (useTotalFallback) {
-                        initialTotalCount
-                    } else {
-                        initialAssistantCount
+
+                    var latestTurnText = directCombinedText
+                    var currentTurnCount = bubbleResult.bubbles.size
+                    effectiveInitialTurnCount = initialAssistantCount
+
+                    if (latestTurnText.isBlank()) {
+                        val pollExtractionScript = if (activeProfileNow.providerId == sumProfile.providerId) {
+                            extractionScript
+                        } else {
+                            TranscriptExtractor.buildExtractionScript(activeProfileNow)
+                        }
+                        val turnEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, pollExtractionScript)
+                        val extractedTranscript = withContext(Dispatchers.Default) {
+                            TranscriptExtractor.parseEvaluateJavascriptResult(
+                                rawEvalResult = turnEval,
+                                providerId = sumTab.preset.id,
+                                providerLabel = sumTab.customLabel,
+                                fallbackUrl = activeUrlNow,
+                                fallbackTitle = sumTab.title
+                            )
+                        }
+                        val assistantTurns = extractedTranscript.messages.filter {
+                            it.role.equals("assistant", ignoreCase = true)
+                        }
+                        val transcriptTurnText = CompressionService.extractFinalTurnFromTranscript(
+                            transcript = extractedTranscript,
+                            sentPromptText = effectivePromptText,
+                            baselineTurnCount = if (activeUrlNow == sumUrl) initialTotalCount else 0
+                        )
+                        if (transcriptTurnText.isNotBlank()) {
+                            latestTurnText = transcriptTurnText
+                        }
+                        val useTotalFallback = assistantTurns.isEmpty() &&
+                            (extractedTranscript.usedHeuristicFallback || extractedTranscript.messages.size > 1)
+                        currentTurnCount = if (useTotalFallback) {
+                            extractedTranscript.messages.size
+                        } else {
+                            maxOf(bubbleResult.bubbles.size, assistantTurns.size)
+                        }
+                        effectiveInitialTurnCount = if (useTotalFallback) {
+                            initialTotalCount
+                        } else {
+                            initialAssistantCount
+                        }
                     }
 
                     val evaluation = CompressionService.evaluateWebTabResponseCompletion(
@@ -2054,7 +2085,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         lastObservedLength = lastObservedLength,
                         lastLengthChangedAtMs = lastLengthChangedAtMs,
                         nowMs = System.currentTimeMillis(),
-                        minReplyChars = 120,
+                        minReplyChars = 100,
                         stabilityWindowMs = 2_500L,
                         initialLastAssistantText = initialLastAssistantText,
                         sentPromptText = effectivePromptText
