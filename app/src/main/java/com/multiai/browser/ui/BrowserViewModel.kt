@@ -180,7 +180,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            ensureTabInitialized(_uiState.value.activeTabId)
+            ensureTabInitializedAsync(_uiState.value.activeTabId)
         }
 
         topicDao.observeAll()
@@ -510,7 +510,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val updatedTopicsForDb = mutableListOf<TopicEntity>()
-        webViewPool.destroyTab(tabId)
         _uiState.update { state ->
             val remappedTopics = state.topics.map { topic ->
                 if (topic.activeAccountSlotId == tabId) {
@@ -553,6 +552,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            webViewPool.destroyTab(tabId)
             ensureTabInitializedAsync(nextActiveId)
         }
         schedulePersistSession()
@@ -672,12 +672,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val current = state.tabs[active.tabId] ?: return@update state
             state.copy(tabs = state.tabs + (active.tabId to current.copy(connectionError = null)))
         }
-        ensureTabInitialized(active.tabId)
-        val failingUrl = error?.failingUrl?.takeIf { it.isNotBlank() }
-        if (failingUrl != null && webViewPool.getIfInitialized(active.tabId)?.url.isNullOrBlank()) {
-            webViewPool.loadUrl(active.tabId, failingUrl)
-        } else {
-            webViewPool.reload(active.tabId)
+        viewModelScope.launch {
+            ensureTabInitializedAsync(active.tabId)
+            val failingUrl = error?.failingUrl?.takeIf { it.isNotBlank() }
+            if (failingUrl != null && webViewPool.getIfInitialized(active.tabId)?.url.isNullOrBlank()) {
+                webViewPool.loadUrl(active.tabId, failingUrl)
+            } else {
+                webViewPool.reload(active.tabId)
+            }
         }
     }
 
@@ -728,7 +730,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         schedulePersistSession()
-        webViewPool.loadHome(active.tabId, active.preset)
+        viewModelScope.launch {
+            webViewPool.loadHome(active.tabId, active.preset)
+        }
     }
 
     fun dismissQuotaAlert() {
@@ -2004,6 +2008,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             val responseText = withTimeoutOrNull(120_000L) {
                 var lastObservedLength = -1
+                var lastObservedText = ""
                 var lastLengthChangedAtMs = System.currentTimeMillis()
                 while (true) {
                     delay(1_000L)
@@ -2088,9 +2093,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         minReplyChars = 100,
                         stabilityWindowMs = 2_500L,
                         initialLastAssistantText = initialLastAssistantText,
-                        sentPromptText = effectivePromptText
+                        sentPromptText = effectivePromptText,
+                        lastObservedText = lastObservedText
                     )
                     lastObservedLength = evaluation.nextLastLength
+                    lastObservedText = evaluation.nextLastText
                     lastLengthChangedAtMs = evaluation.nextLastChangedAtMs
                     lastDetectedTurns = currentTurnCount
                     lastTurnChars = latestTurnText.trim().length
@@ -2176,17 +2183,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun ensureTabInitializedAsync(tabId: String) {
         val tab = _uiState.value.tabs[tabId] ?: return
         webViewPool.getOrCreateAsync(
-            tabId = tab.tabId,
-            preset = tab.preset,
-            initialUrl = tab.currentUrl,
-            isDesktopMode = tab.isDesktopMode
-        )
-        syncPoolState()
-    }
-
-    private fun ensureTabInitialized(tabId: String) {
-        val tab = _uiState.value.tabs[tabId] ?: return
-        webViewPool.getOrCreate(
             tabId = tab.tabId,
             preset = tab.preset,
             initialUrl = tab.currentUrl,

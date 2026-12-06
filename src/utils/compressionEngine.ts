@@ -661,6 +661,7 @@ export function buildWebTabFileAttachmentPrompt(params: {
 export interface WebTabPollEvaluation {
   shouldReturnNow: boolean;
   nextLastLength: number;
+  nextLastText: string;
   nextLastChangedAtMs: number;
   extractedReply: string | null;
   matchesSentPrompt: boolean;
@@ -1067,6 +1068,7 @@ export function evaluateWebTabResponseCompletion(params: {
   stabilityWindowMs?: number;
   initialLastAssistantText?: string;
   sentPromptText?: string;
+  lastObservedText?: string;
 }): WebTabPollEvaluation {
   const {
     latestAssistantText,
@@ -1078,6 +1080,7 @@ export function evaluateWebTabResponseCompletion(params: {
     stabilityWindowMs = 2_500,
     initialLastAssistantText = '',
     sentPromptText = '',
+    lastObservedText = '',
   } = params;
   const trimmed = latestAssistantText.trim();
   const currentLength = trimmed.length;
@@ -1095,18 +1098,22 @@ export function evaluateWebTabResponseCompletion(params: {
     return {
       shouldReturnNow: false,
       nextLastLength: -1,
+      nextLastText: '',
       nextLastChangedAtMs: nowMs,
       extractedReply: null,
       matchesSentPrompt,
     };
   }
-  const updatedChangedAtMs =
-    currentLength !== lastObservedLength ? nowMs : lastLengthChangedAtMs;
+  const hasChanged = lastObservedText
+    ? trimmed !== lastObservedText
+    : currentLength !== lastObservedLength;
+  const updatedChangedAtMs = hasChanged ? nowMs : lastLengthChangedAtMs;
   const stableForMs = Math.max(0, nowMs - updatedChangedAtMs);
   const completed = !isStreaming && stableForMs >= stabilityWindowMs;
   return {
     shouldReturnNow: completed,
     nextLastLength: currentLength,
+    nextLastText: trimmed,
     nextLastChangedAtMs: updatedChangedAtMs,
     extractedReply: completed ? trimmed : null,
     matchesSentPrompt: false,

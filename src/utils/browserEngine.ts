@@ -454,6 +454,8 @@ export const SHARED_OAUTH_DOMAINS = [
   'accounts.google.com',
   'google.com',
   '.google.com',
+  'google.co.uk',
+  '.google.co.uk',
   'appleid.apple.com',
   'auth0.com',
   'login.microsoftonline.com',
@@ -470,13 +472,12 @@ function cleanOAuthHost(domain: string): string {
 
 export function isSharedOAuthDomain(domain: string): boolean {
   const clean = cleanOAuthHost(domain);
+  const googleRoot = /^\.?google\.[a-z]{2,}(?:\.[a-z]{2})?$/.test(clean);
+  const googleAuthHost = /^(?:accounts|myaccount|apis)\.google\.[a-z]{2,}(?:\.[a-z]{2})?$/.test(clean);
   return (
-    clean === 'google.com' ||
-    clean === '.google.com' ||
-    clean === 'accounts.google.com' ||
-    clean === 'myaccount.google.com' ||
+    googleRoot ||
+    googleAuthHost ||
     clean === 'oauth.googleusercontent.com' ||
-    clean === 'apis.google.com' ||
     clean === 'appleid.apple.com' ||
     clean === '.appleid.apple.com' ||
     clean === 'auth0.com' ||
@@ -564,39 +565,15 @@ export function computeCookieSwapPlan(params: {
     };
   }
 
-  const isGoogleSwap =
-    targetDomains.some((d) =>
-      ['gemini.google.com', 'aistudio.google.com'].some((g) =>
-        cleanOAuthHost(d).includes(g)
-      )
-    ) &&
-    (Boolean(lastSlotIdForTargetProvider) ||
-      previousDomains.some((d) =>
-        ['gemini.google.com', 'aistudio.google.com'].some((g) =>
-          cleanOAuthHost(d).includes(g)
-        )
-      ));
-
-  const scopedDomains = isGoogleSwap
-    ? targetDomains.filter((d) => {
-        const h = cleanOAuthHost(d);
-        return (
-          h !== 'appleid.apple.com' &&
-          h !== 'auth0.com' &&
-          !h.endsWith('.auth0.com') &&
-          h !== 'login.microsoftonline.com' &&
-          h !== 'login.live.com'
-        );
-      })
-    : targetDomains.filter((d) => !isSharedOAuthDomain(d));
+  // Google OAuth cookies are shared by Gemini and other Google properties. Keep them
+  // in the browser's shared jar; only provider-owned hosts are eligible for slot swaps.
+  const scopedDomains = targetDomains.filter((d) => !isSharedOAuthDomain(d));
 
   return {
     isSameProviderSwap: true,
     domainsToClear: scopedDomains,
     domainsToRestore: scopedDomains,
-    preservedOAuthDomains: isGoogleSwap
-      ? ['appleid.apple.com', 'auth0.com', 'login.microsoftonline.com']
-      : [...SHARED_OAUTH_DOMAINS],
+    preservedOAuthDomains: [...SHARED_OAUTH_DOMAINS],
     shouldFlushBeforeLoad: true,
   };
 }
