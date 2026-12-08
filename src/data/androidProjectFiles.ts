@@ -74,7 +74,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings with 6 Quick Provider Presets (Kilo AI, Gemini Free, Groq, OpenRouter, NVIDIA NIM, Cookie-Safe Web-Tab), Web-Tab AI slot selector, Test Connection probe, Dark Mode for Websites, Auto-Continue (#1 -> #2), Budget (4k-60k), and live scraper_profiles.json editor.',
+    summary: 'Material 3 settings with 10 API provider presets (Gemini, Groq, OpenRouter, Kilo AI, NVIDIA NIM, Mistral, Together AI, DeepSeek, OpenAI, Custom), multi-profile priority-ordered failover list, Test Connection and Fetch Supported Models probes, Dark Mode for Websites, Auto-Continue Same Provider, Chunk Size / Target Budget / Verbatim Tail controls, and live scraper_profiles.json editor.',
     content: settingsScreenKt,
   },
   {
@@ -146,7 +146,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Two-tier extractor (chatgpt-exporter + deepseek-exporter + SingleFile IntersectionObserver/lazy-resource hook + Turndown v7.2.5): Tier 1 session-API fetch + Tier 2 full-history hydration, Gemini English/Arabic visually-hidden heading stripping, KaTeX, GFM tables, and dynamic fences.',
+    summary: 'Two-tier extractor (chatgpt-exporter + deepseek-exporter + SingleFile IntersectionObserver/lazy-resource hook + Turndown v7.2.5): Tier 1 session-API fetch + Tier 2 boundary-confirmed full-history hydration with complete virtualized-turn sweep, Gemini English/Arabic visually-hidden heading stripping, KaTeX, GFM tables, and dynamic fences.',
     content: transcriptExtractorKt,
   },
   {
@@ -154,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) with direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, SPA-redirect-safe >100-char + 2.5s stability detection without turn-count gating, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
+    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) with direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, SPA-redirect-safe >20-char + 2.5s stability detection with a 15s stale-stream grace and no turn-count gating, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
     content: compressionServiceKt,
   },
   {
@@ -170,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization using direct assistant-bubble polling with TranscriptExtractor fallback, long-transcript handoff_source_transcript.md Web-Tab attachment via FileProvider, NonCancellable cleanup, deterministic topics, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization using direct assistant-bubble polling with TranscriptExtractor fallback, boundary-verified transcript extraction and native WebChrome FileProvider .md attachment for handoff and Web-Tab summarization, NonCancellable cleanup, deterministic topics, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -378,7 +378,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionServiceTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, turn-count-independent >100-char + 2.5s completion, multi-turn post-prompt aggregation, >6,000-char .md attachment delegation, Test Connection probe, and normalizeConversationChainKey.',
+    summary: 'JUnit 4 tests verifying direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, turn-count-independent >20-char + 2.5s completion with stale-stream grace, multi-turn post-prompt aggregation, >6,000-char .md attachment delegation, Test Connection probe, and normalizeConversationChainKey.',
     content: compressionServiceTestKt,
   },
   {

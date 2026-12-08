@@ -3,6 +3,7 @@ package com.multiai.browser.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +24,8 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -30,12 +33,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -52,16 +54,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.multiai.browser.data.settings.CompressionSettings
-import com.multiai.browser.data.settings.LlmProviderFormat
-import com.multiai.browser.data.settings.SummarizationMode
-import com.multiai.browser.model.TabUiState
+import com.multiai.browser.data.settings.ApiProfile
 import com.multiai.browser.scraper.ConnectionTestResult
+import com.multiai.browser.scraper.SupportedModelsResult
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     currentSettings: CompressionSettings,
-    availableTabs: List<TabUiState>,
     darkModeForWebsites: Boolean,
     onToggleDarkModeForWebsites: (Boolean) -> Unit,
     scraperProfilesJson: String,
@@ -70,21 +70,22 @@ fun SettingsScreen(
     onSaveSettings: (CompressionSettings) -> Unit,
     onResetDefaults: () -> Unit,
     onNavigateBack: () -> Unit,
-    onTestConnection: (CompressionSettings, (ConnectionTestResult) -> Unit) -> Unit = { _, cb ->
+    onTestConnection: (ApiProfile, (ConnectionTestResult) -> Unit) -> Unit = { _, cb ->
         cb(ConnectionTestResult(false, "Connection testing unavailable"))
+    },
+    onFetchModels: (ApiProfile, (SupportedModelsResult?, String?) -> Unit) -> Unit = { _, cb ->
+        cb(null, "Model discovery unavailable")
     },
     modifier: Modifier = Modifier
 ) {
-    var summarizationMode by remember(currentSettings) {
-        mutableStateOf(currentSettings.summarizationMode)
-    }
-    var summarizerTabId by remember(currentSettings) {
-        mutableStateOf(currentSettings.summarizerTabId)
-    }
-    var providerFormat by remember(currentSettings) { mutableStateOf(currentSettings.providerFormat) }
-    var baseUrl by remember(currentSettings) { mutableStateOf(currentSettings.baseUrl) }
-    var apiKey by remember(currentSettings) { mutableStateOf(currentSettings.apiKey) }
-    var modelName by remember(currentSettings) { mutableStateOf(currentSettings.modelName) }
+    var apiProfiles by remember(currentSettings) { mutableStateOf(currentSettings.apiProfiles) }
+    var modelCatalog by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var modelFetchMessages by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var connectionTestMessages by remember { mutableStateOf<Map<String, ConnectionTestResult>>(emptyMap()) }
+    var loadingModelProfiles by remember { mutableStateOf(setOf<String>()) }
+    var testingProfiles by remember { mutableStateOf(setOf<String>()) }
+    var showProviderMenuFor by remember { mutableStateOf<String?>(null) }
+    var showAddProviderMenu by remember { mutableStateOf(false) }
     var chunkSizeText by remember(currentSettings) {
         mutableStateOf(currentSettings.chunkSizeChars.toString())
     }
@@ -97,13 +98,24 @@ fun SettingsScreen(
     var autoContinueSameProvider by remember(currentSettings) {
         mutableStateOf(currentSettings.autoContinueSameProvider)
     }
-    var showApiKey by remember { mutableStateOf(false) }
+    var showApiKeyProfiles by remember { mutableStateOf(setOf<String>()) }
     var showSelectorEditor by remember { mutableStateOf(false) }
     var editableScraperJson by remember(scraperProfilesJson) { mutableStateOf(scraperProfilesJson) }
     var selectorErrorMessage by remember { mutableStateOf<String?>(null) }
-    var isTestingConnection by remember { mutableStateOf(false) }
-    var connectionTestToken by remember { mutableStateOf(0) }
-    var connectionTestResult by remember { mutableStateOf<ConnectionTestResult?>(null) }
+
+    fun updateProfile(id: String, transform: (ApiProfile) -> ApiProfile) {
+        apiProfiles = apiProfiles.map { if (it.id == id) transform(it) else it }
+        modelFetchMessages = modelFetchMessages - id
+        connectionTestMessages = connectionTestMessages - id
+    }
+
+    fun moveProfile(index: Int, destination: Int) {
+        if (destination !in apiProfiles.indices) return
+        val reordered = apiProfiles.toMutableList()
+        val profile = reordered.removeAt(index)
+        reordered.add(destination, profile)
+        apiProfiles = reordered
+    }
 
     BackHandler(onBack = onNavigateBack)
 
@@ -210,295 +222,235 @@ fun SettingsScreen(
             HorizontalDivider()
 
             Text(
-                text = "Real AI Summarization Engine",
+                text = "API Summarization (No Cookies)",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "Strictly uses a real AI model (Cookie-Safe Web-Tab AI with zero API key, or External AI API with CookieJar.NO_COOKIES). Never fakes summaries locally or falls back silently.",
+                text = "Summaries use only the enabled API profiles below. Profiles run in priority order and continue at the failed chunk when an API is rate limited or unavailable. API keys are stored in encrypted app preferences.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-
             Text(
-                text = "Quick Provider Preset",
+                text = "API Profiles · priority order",
                 style = MaterialTheme.typography.labelLarge
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                CompressionSettings.PRESETS.forEach { preset ->
-                    val isSelected = if (preset.summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
-                        summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER
-                    } else {
-                        summarizationMode == SummarizationMode.EXTERNAL_API &&
-                            baseUrl.trim().trimEnd('/').equals(
-                                preset.baseUrl.trim().trimEnd('/'),
-                                ignoreCase = true
-                            )
-                    }
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = {
-                            connectionTestResult = null
-                            summarizationMode = preset.summarizationMode
-                            if (preset.summarizationMode == SummarizationMode.EXTERNAL_API) {
-                                providerFormat = preset.providerFormat
-                                baseUrl = preset.baseUrl
-                                modelName = preset.modelName
-                            }
-                        },
-                        label = { Text(preset.label, maxLines = 1) }
-                    )
-                }
-            }
-
-            Text(
-                text = "Summarization Mode",
-                style = MaterialTheme.typography.labelLarge
-            )
-
-            val visibleModes = listOf(
-                SummarizationMode.WEB_TAB_SUMMARIZER,
-                SummarizationMode.EXTERNAL_API
-            )
-
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                visibleModes.forEachIndexed { index, mode ->
-                    SegmentedButton(
-                        selected = summarizationMode == mode,
-                        onClick = {
-                            connectionTestResult = null
-                            summarizationMode = mode
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(
-                            index = index,
-                            count = visibleModes.size
-                        )
-                    ) {
-                        Text(
-                            text = if (mode == SummarizationMode.WEB_TAB_SUMMARIZER) {
-                                "Web-Tab AI (Zero Key)"
-                            } else {
-                                "External API (No Cookies)"
-                            },
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                tonalElevation = 1.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = summarizationMode.displayName,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = summarizationMode.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            if (summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
-                HorizontalDivider()
-
-                Text(
-                    text = "Summarizer AI Account Tab",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Text(
-                    text = "Pick any logged-in AI browser tab to summarize transcripts safely without an API key. Active source chat state is preserved.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    availableTabs.forEach { tab ->
-                        FilterChip(
-                            selected = summarizerTabId == tab.tabId,
-                            onClick = { summarizerTabId = tab.tabId },
-                            label = { Text(tab.customLabel, maxLines = 1) }
-                        )
-                    }
-                }
-            }
-
-            if (summarizationMode == SummarizationMode.EXTERNAL_API) {
-                HorizontalDivider()
-
-                Text(
-                    text = "Provider Format",
-                    style = MaterialTheme.typography.labelLarge
-                )
-
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    LlmProviderFormat.entries.forEachIndexed { index, format ->
-                        SegmentedButton(
-                            selected = providerFormat == format,
-                            onClick = {
-                                val prevDefault = providerFormat.defaultBaseUrl
-                                providerFormat = format
-                                if (baseUrl.isBlank() || baseUrl == prevDefault) {
-                                    baseUrl = format.defaultBaseUrl
-                                }
-                                connectionTestResult = null
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = index,
-                                count = LlmProviderFormat.entries.size
-                            )
-                        ) {
-                            Text(
-                                text = if (format == LlmProviderFormat.OPENAI_COMPATIBLE) {
-                                    "OpenAI-Compatible"
-                                } else {
-                                    "Gemini REST"
-                                },
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = {
-                        baseUrl = it
-                        connectionTestResult = null
-                    },
-                    label = { Text("Base URL") },
-                    placeholder = { Text(providerFormat.defaultBaseUrl) },
-                    supportingText = {
-                        Text(
-                            if (providerFormat == LlmProviderFormat.OPENAI_COMPATIBLE) {
-                                "Supports Kilo, Gemini OpenAI endpoint, Groq, OpenRouter, NVIDIA NIM, or http://127.0.0.1 proxies."
-                            } else {
-                                "Default: https://generativelanguage.googleapis.com"
-                            }
-                        )
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = {
-                        apiKey = it
-                        connectionTestResult = null
-                    },
-                    label = { Text("API Key (required for cloud providers)") },
-                    placeholder = { Text("Paste provider API key (blank allowed only for localhost)") },
-                    visualTransformation = if (showApiKey) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        IconButton(onClick = { showApiKey = !showApiKey }) {
-                            Icon(
-                                imageVector = if (showApiKey) {
-                                    Icons.Rounded.VisibilityOff
-                                } else {
-                                    Icons.Rounded.Visibility
-                                },
-                                contentDescription = if (showApiKey) "Hide API key" else "Show API key"
-                            )
-                        }
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = modelName,
-                    onValueChange = {
-                        modelName = it
-                        connectionTestResult = null
-                    },
-                    label = { Text("Model Name") },
-                    placeholder = { Text("kilo/auto") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
+            Box {
                 OutlinedButton(
-                    onClick = {
-                        val requestToken = connectionTestToken + 1
-                        connectionTestToken = requestToken
-                        isTestingConnection = true
-                        connectionTestResult = null
-                        val draftSettings = CompressionSettings(
-                            summarizationMode = summarizationMode,
-                            summarizerTabId = summarizerTabId,
-                            providerFormat = providerFormat,
-                            baseUrl = baseUrl,
-                            apiKey = apiKey,
-                            modelName = modelName,
-                            chunkSizeChars = chunkSizeText.toIntOrNull()
-                                ?: CompressionSettings.DEFAULT_CHUNK_SIZE_CHARS,
-                            targetBudgetChars = targetBudgetText.toIntOrNull()
-                                ?: CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS,
-                            autoContinueSameProvider = autoContinueSameProvider,
-                            verbatimTailTurns = verbatimTailText.toIntOrNull()
-                                ?: CompressionSettings.DEFAULT_VERBATIM_TAIL_TURNS
-                        )
-                        onTestConnection(draftSettings) { result ->
-                            if (connectionTestToken == requestToken) {
-                                isTestingConnection = false
-                                connectionTestResult = result
-                            }
-                        }
-                    },
-                    enabled = !isTestingConnection,
-                    modifier = Modifier.fillMaxWidth()
+                    onClick = { showAddProviderMenu = true },
+                    enabled = apiProfiles.size < CompressionSettings.MAX_API_PROFILES
+                ) { Text("Add API Profile") }
+                DropdownMenu(
+                    expanded = showAddProviderMenu,
+                    onDismissRequest = { showAddProviderMenu = false }
                 ) {
-                    Text(if (isTestingConnection) "Testing Connection..." else "Test Connection")
-                }
-
-                connectionTestResult?.let { res ->
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = if (res.ok) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.errorContainer
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = res.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (res.ok) {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            },
-                            modifier = Modifier.padding(12.dp)
+                    CompressionSettings.PRESETS.forEach { preset ->
+                        DropdownMenuItem(
+                            text = { Text(preset.label) },
+                            onClick = {
+                                if (apiProfiles.size < CompressionSettings.MAX_API_PROFILES) {
+                                    apiProfiles = apiProfiles + ApiProfile.fromPreset(preset)
+                                }
+                                showAddProviderMenu = false
+                            }
                         )
                     }
                 }
             }
 
+            if (apiProfiles.isEmpty()) {
+                Text(
+                    text = "Add at least one API profile before summarizing a chat.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            apiProfiles.forEachIndexed { index, profile ->
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TextField(
+                                value = profile.name,
+                                onValueChange = { value -> updateProfile(profile.id) { it.copy(name = value) } },
+                                label = { Text("API #${index + 1} profile name") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = profile.enabled,
+                                onCheckedChange = { value -> updateProfile(profile.id) { it.copy(enabled = value) } }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                OutlinedButton(
+                                    onClick = { showProviderMenuFor = profile.id },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text(CompressionSettings.presetById(profile.providerId)?.label ?: "Custom provider") }
+                                DropdownMenu(
+                                    expanded = showProviderMenuFor == profile.id,
+                                    onDismissRequest = { showProviderMenuFor = null }
+                                ) {
+                                    CompressionSettings.PRESETS.forEach { preset ->
+                                        DropdownMenuItem(
+                                            text = { Text(preset.label) },
+                                            onClick = {
+                                                updateProfile(profile.id) {
+                                                    val shouldRename = it.name == CompressionSettings.presetById(it.providerId)?.label
+                                                    it.copy(
+                                                        name = if (shouldRename) preset.label else it.name,
+                                                        providerId = preset.id,
+                                                        providerFormat = preset.providerFormat,
+                                                        baseUrl = preset.baseUrl,
+                                                        apiKey = "",
+                                                        modelName = preset.modelName
+                                                    )
+                                                }
+                                                showProviderMenuFor = null
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            OutlinedButton(onClick = { moveProfile(index, index - 1) }, enabled = index > 0) { Text("↑") }
+                            OutlinedButton(onClick = { moveProfile(index, index + 1) }, enabled = index < apiProfiles.lastIndex) { Text("↓") }
+                            TextButton(onClick = { apiProfiles = apiProfiles.filterNot { it.id == profile.id } }) { Text("Remove") }
+                        }
+
+                        OutlinedTextField(
+                            value = profile.baseUrl,
+                            onValueChange = { value -> updateProfile(profile.id) { it.copy(baseUrl = value) } },
+                            label = { Text("Base URL") },
+                            placeholder = { Text("https://provider.example/v1") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = profile.apiKey,
+                            onValueChange = { value -> updateProfile(profile.id) { it.copy(apiKey = value) } },
+                            label = { Text("API key") },
+                            visualTransformation = if (profile.id in showApiKeyProfiles) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        showApiKeyProfiles = if (profile.id in showApiKeyProfiles) {
+                                            showApiKeyProfiles - profile.id
+                                        } else {
+                                            showApiKeyProfiles + profile.id
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = if (profile.id in showApiKeyProfiles) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (profile.id in showApiKeyProfiles) "Hide API key" else "Show API key"
+                                    )
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = profile.modelName,
+                            onValueChange = { value -> updateProfile(profile.id) { it.copy(modelName = value) } },
+                            label = { Text("Model ID · type to search or enter manually") },
+                            placeholder = { Text("${CompressionSettings.presetById(profile.providerId)?.modelName.orEmpty()}") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val matchingModels = modelCatalog[profile.id].orEmpty().filter { model ->
+                            profile.modelName.isBlank() || model.contains(profile.modelName.trim(), ignoreCase = true)
+                        }
+                        if (matchingModels.isNotEmpty()) {
+                            Text(
+                                text = "${matchingModels.size} matching supported models · select one or keep your manual model ID",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                matchingModels.take(8).forEach { model ->
+                                    TextButton(
+                                        onClick = { updateProfile(profile.id) { it.copy(modelName = model) } },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(model, modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    loadingModelProfiles = loadingModelProfiles + profile.id
+                                    modelFetchMessages = modelFetchMessages - profile.id
+                                    onFetchModels(profile) { result, error ->
+                                        loadingModelProfiles = loadingModelProfiles - profile.id
+                                        if (result != null) {
+                                            modelCatalog = modelCatalog + (profile.id to result.models)
+                                            modelFetchMessages = modelFetchMessages + (profile.id to result.message)
+                                        } else {
+                                            modelFetchMessages = modelFetchMessages + (profile.id to (error ?: "Model discovery failed."))
+                                        }
+                                    }
+                                },
+                                enabled = profile.id !in loadingModelProfiles
+                            ) {
+                                Text(if (profile.id in loadingModelProfiles) "Loading models…" else "Fetch Supported Models")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    testingProfiles = testingProfiles + profile.id
+                                    connectionTestMessages = connectionTestMessages - profile.id
+                                    onTestConnection(profile) { result ->
+                                        testingProfiles = testingProfiles - profile.id
+                                        connectionTestMessages = connectionTestMessages + (profile.id to result)
+                                    }
+                                },
+                                enabled = profile.id !in testingProfiles
+                            ) {
+                                Text(if (profile.id in testingProfiles) "Testing…" else "Test Connection")
+                            }
+                        }
+                        modelFetchMessages[profile.id]?.let { message ->
+                            Text(message, style = MaterialTheme.typography.bodySmall)
+                        }
+                        connectionTestMessages[profile.id]?.let { result ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = if (result.ok) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = result.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (result.ok) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             OutlinedTextField(
                 value = chunkSizeText,
                 onValueChange = { input ->
@@ -565,12 +517,7 @@ fun SettingsScreen(
                             ?: CompressionSettings.DEFAULT_VERBATIM_TAIL_TURNS
                         onSaveSettings(
                             CompressionSettings(
-                                summarizationMode = summarizationMode,
-                                summarizerTabId = summarizerTabId,
-                                providerFormat = providerFormat,
-                                baseUrl = baseUrl,
-                                apiKey = apiKey,
-                                modelName = modelName,
+                                apiProfiles = apiProfiles,
                                 chunkSizeChars = parsedChunk,
                                 targetBudgetChars = parsedBudget,
                                 autoContinueSameProvider = autoContinueSameProvider,

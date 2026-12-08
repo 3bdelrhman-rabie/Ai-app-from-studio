@@ -21,6 +21,7 @@ import com.multiai.browser.data.local.BrowserDatabase
 import com.multiai.browser.data.local.ChatTranscriptEntity
 import com.multiai.browser.data.local.TopicEntity
 import com.multiai.browser.data.settings.CompressionSettings
+import com.multiai.browser.data.settings.ApiProfile
 import com.multiai.browser.data.settings.CompressionSettingsRepository
 import com.multiai.browser.data.settings.PersistedSessionState
 import com.multiai.browser.data.settings.PersistedTabSlot
@@ -43,7 +44,6 @@ import com.multiai.browser.scraper.ConnectionTestResult
 import com.multiai.browser.scraper.HandoffInjector
 import com.multiai.browser.scraper.ScraperConfigRepository
 import com.multiai.browser.scraper.TranscriptExtractor
-import com.multiai.browser.scraper.WebTabSummarizerDelegate
 import com.multiai.browser.webview.WebViewEventListener
 import com.multiai.browser.webview.WebViewPool
 import kotlinx.coroutines.CancellationException
@@ -61,6 +61,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -91,7 +93,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var heldFileChooserParams: WebChromeClient.FileChooserParams? = null
     private var pendingAudioPermissionRequest: PermissionRequest? = null
     @Volatile
-    private var pendingSummarizerTempMdPath: String? = null
+    private var pendingMarkdownFilePath: String? = null
+    @Volatile
+    private var pendingMarkdownFileTabId: String? = null
+    private val markdownFileChooserMutex = Mutex()
 
     private val scraperConfigRepository = ScraperConfigRepository(application.applicationContext)
     private val settingsRepository = CompressionSettingsRepository(application.applicationContext)
@@ -113,7 +118,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val lastQuotaAlertEpochByTab = mutableMapOf<String, Long>()
     private val lastLongChatAlertEpochByTab = mutableMapOf<String, Long>()
     private val lastThresholdAlertCharCountByTab = mutableMapOf<String, Int>()
+    private var activeOperationJob: Job? = null
     private var activeInjectionJob: Job? = null
+    private var injectionGeneration = 0L
     private var persistSessionJob: Job? = null
 
     init {
@@ -180,7 +187,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            ensureTabInitialized(_uiState.value.activeTabId)
+            ensureTabInitializedAsync(_uiState.value.activeTabId)
         }
 
         topicDao.observeAll()
@@ -482,8 +489,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val removed = currentState.tabs[tabId] ?: return
-        if (removed.isBusySummarizing ||
-            webViewPool.isTabBusySummarizing(tabId) ||
+        if (
             currentState.isExtracting ||
             currentState.isCompressing ||
             currentState.isInjectingHandoff
@@ -504,13 +510,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         lastLongChatAlertEpochByTab.remove(tabId)
         lastThresholdAlertCharCountByTab.remove(tabId)
 
-        val currentSettings = settingsRepository.getCurrent()
-        if (currentSettings.summarizerTabId == tabId) {
-            settingsRepository.saveSettings(currentSettings.copy(summarizerTabId = nextActiveId))
-        }
-
         val updatedTopicsForDb = mutableListOf<TopicEntity>()
-        webViewPool.destroyTab(tabId)
         _uiState.update { state ->
             val remappedTopics = state.topics.map { topic ->
                 if (topic.activeAccountSlotId == tabId) {
@@ -553,6 +553,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            webViewPool.destroyTab(tabId)
             ensureTabInitializedAsync(nextActiveId)
         }
         schedulePersistSession()
@@ -598,7 +599,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun saveCompressionSettings(updated: CompressionSettings) {
         settingsRepository.saveSettings(updated)
-        _snackbarEvents.tryEmit("Compression settings saved (${updated.summarizationMode.displayName})")
+        val enabledCount = updated.apiProfiles.count { it.enabled }
+        _snackbarEvents.tryEmit("Compression settings saved ($enabledCount enabled API profile${if (enabledCount == 1) "" else "s"})")
     }
 
     fun resetCompressionSettings() {
@@ -610,13 +612,38 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(summarizationError = null) }
     }
 
+    fun stopCurrentOperation() {
+        val operation = activeOperationJob
+        val injection = activeInjectionJob
+        if (operation?.isActive != true && injection?.isActive != true) return
+        compressionService.cancelActiveRequests()
+        operation?.cancel(CancellationException("Stopped by user"))
+        injection?.cancel(CancellationException("Stopped by user"))
+        _snackbarEvents.tryEmit("Stopped the active operation")
+    }
+
     fun testCompressionConnection(
-        settings: CompressionSettings,
+        profile: ApiProfile,
         onResult: (ConnectionTestResult) -> Unit
     ) {
         viewModelScope.launch {
-            val result = compressionService.testConnection(settings)
+            val result = compressionService.testConnection(profile)
             onResult(result)
+        }
+    }
+
+    fun fetchSupportedModels(
+        profile: ApiProfile,
+        onResult: (com.multiai.browser.scraper.SupportedModelsResult?, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                onResult(compressionService.fetchSupportedModels(profile), null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onResult(null, e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Model discovery failed.")
+            }
         }
     }
 
@@ -672,12 +699,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val current = state.tabs[active.tabId] ?: return@update state
             state.copy(tabs = state.tabs + (active.tabId to current.copy(connectionError = null)))
         }
-        ensureTabInitialized(active.tabId)
-        val failingUrl = error?.failingUrl?.takeIf { it.isNotBlank() }
-        if (failingUrl != null && webViewPool.getIfInitialized(active.tabId)?.url.isNullOrBlank()) {
-            webViewPool.loadUrl(active.tabId, failingUrl)
-        } else {
-            webViewPool.reload(active.tabId)
+        viewModelScope.launch {
+            ensureTabInitializedAsync(active.tabId)
+            val failingUrl = error?.failingUrl?.takeIf { it.isNotBlank() }
+            if (failingUrl != null && webViewPool.getIfInitialized(active.tabId)?.url.isNullOrBlank()) {
+                webViewPool.loadUrl(active.tabId, failingUrl)
+            } else {
+                webViewPool.reload(active.tabId)
+            }
         }
     }
 
@@ -728,7 +757,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         schedulePersistSession()
-        webViewPool.loadHome(active.tabId, active.preset)
+        viewModelScope.launch {
+            webViewPool.loadHome(active.tabId, active.preset)
+        }
     }
 
     fun dismissQuotaAlert() {
@@ -953,7 +984,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        viewModelScope.launch {
+        activeOperationJob = viewModelScope.launch {
             try {
                 val transcript = extractTranscriptWithHydration(
                     tabId = targetTab.tabId,
@@ -1011,11 +1042,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     "Markdown export failed: ${e.localizedMessage ?: "Unknown error"}"
                 )
             } finally {
-                _uiState.update {
-                    it.copy(
-                        isExtracting = false,
-                        compressionStatusMessage = null
-                    )
+                withContext(NonCancellable) {
+                    try {
+                        webViewPool.evaluateJavascriptAsync(
+                            targetTab.tabId,
+                            TranscriptExtractor.buildCancelHydrationScript()
+                        )
+                    } catch (_: Exception) {
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            compressionStatusMessage = null
+                        )
+                    }
+                    activeOperationJob = null
                 }
             }
         }
@@ -1158,6 +1199,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         schedulePersistSession()
 
         activeInjectionJob?.cancel()
+        val thisInjectionGeneration = ++injectionGeneration
         activeInjectionJob = viewModelScope.launch {
             try {
                 ensureTabInitializedAsync(targetTabId)
@@ -1194,30 +1236,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     rawTranscriptFileName = rawFileName,
                     attachRawMd = attachRawMd
                 )
-                val injectScript = HandoffInjector.buildInjectPromptScript(profile, promptText)
+                val targetLabel = targetTab.customLabel
+                val hopNumber = handoff.hopNumber
+                var fileAttached = false
+                if (attachRawMd) {
+                    fileAttached = attachMarkdownThroughNativeChooser(
+                        tabId = targetTabId,
+                        profile = profile,
+                        filePath = handoff.rawTranscriptPath
+                    )
+                    if (fileAttached) {
+                        _uiState.update { it.copy(autoAttachRawMdOnFileChooser = false) }
+                    }
+                    if (!fileAttached) {
+                        throw IllegalStateException("Could not attach $rawFileName to $targetLabel; the provider did not open a compatible native file chooser.")
+                    }
+                }
 
                 _uiState.update {
-                    it.copy(injectionStatusMessage = "Injecting Hop #${handoff.hopNumber} brief into ${targetTab.customLabel}...")
+                    it.copy(injectionStatusMessage = "Injecting Hop #$hopNumber brief into $targetLabel...")
                 }
 
+                val injectScript = HandoffInjector.buildInjectPromptScript(profile, promptText)
                 val rawInjectResult = webViewPool.evaluateJavascriptAsync(targetTabId, injectScript)
                 val injectResult = HandoffInjector.parseInjectionResult(rawInjectResult)
-
-                var fileAttachedViaDom = false
-                if (attachRawMd) {
-                    val rawMdContent = withContext(Dispatchers.IO) {
-                        File(handoff.rawTranscriptPath).takeIf { it.exists() }?.readText(Charsets.UTF_8)
-                    }
-                    if (!rawMdContent.isNullOrBlank()) {
-                        val attachScript = HandoffInjector.buildAttachMarkdownFileScript(
-                            profile = profile,
-                            fileName = rawFileName,
-                            fileContent = rawMdContent
-                        )
-                        val attachEval = webViewPool.evaluateJavascriptAsync(targetTabId, attachScript)
-                        fileAttachedViaDom = HandoffInjector.parseAttachmentResult(attachEval).attached
-                    }
-                }
 
                 var autoSendClicked = false
                 if (injectResult.injected && autoSend) {
@@ -1253,7 +1295,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 "Auto-continued Hop #${handoff.hopNumber + 1} on ${targetTab.customLabel} and clicked Send."
                             autoSend ->
                                 "Injected Hop #${handoff.hopNumber + 1} into ${targetTab.customLabel}. Tap Send."
-                            attachRawMd && fileAttachedViaDom ->
+                            attachRawMd && fileAttached ->
                                 "Brief + $rawFileName injected into ${targetTab.customLabel} (Hop #${handoff.hopNumber + 1}). Tap Send."
                             attachRawMd ->
                                 "Brief injected into ${targetTab.customLabel}. FileChooser armed for $rawFileName."
@@ -1268,11 +1310,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             } finally {
-                _uiState.update {
-                    it.copy(
-                        isInjectingHandoff = false,
-                        injectionStatusMessage = null
-                    )
+                if (thisInjectionGeneration == injectionGeneration) {
+                    _uiState.update {
+                        it.copy(
+                            isInjectingHandoff = false,
+                            injectionStatusMessage = null,
+                            autoAttachRawMdOnFileChooser = false
+                        )
+                    }
+                    activeInjectionJob = null
                 }
             }
         }
@@ -1292,29 +1338,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         viewModelScope.launch {
-            val rawMdContent = withContext(Dispatchers.IO) {
-                File(banner.event.rawTranscriptPath).takeIf { it.exists() }?.readText(Charsets.UTF_8)
+            val rawMdName = banner.rawFileName
+            val attached = attachMarkdownThroughNativeChooser(
+                tabId = activeTab.tabId,
+                profile = profile,
+                filePath = banner.event.rawTranscriptPath
+            )
+            if (attached) {
+                _uiState.update { it.copy(autoAttachRawMdOnFileChooser = false) }
             }
-            if (!rawMdContent.isNullOrBlank()) {
-                val attachScript = HandoffInjector.buildAttachMarkdownFileScript(
-                    profile = profile,
-                    fileName = banner.rawFileName,
-                    fileContent = rawMdContent
-                )
-                val attachResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, attachScript)
-                if (HandoffInjector.parseAttachmentResult(attachResult).attached) {
-                    _snackbarEvents.tryEmit("Attached ${banner.rawFileName} via DataTransfer paste/file input.")
-                    return@launch
-                }
-            }
-            val clickFileScript = HandoffInjector.buildClickFileInputScript(profile)
-            val rawResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, clickFileScript)
-            val clicked = rawResult?.contains("\"clicked\":true") == true
-            if (clicked) {
-                _snackbarEvents.tryEmit("Attaching ${banner.rawFileName} backup from Room DB...")
-            } else {
-                _snackbarEvents.tryEmit("Auto-attach armed for ${banner.rawFileName}; tap page upload or Share .md File.")
-            }
+            _snackbarEvents.tryEmit(
+                if (attached) "Attached $rawMdName through the provider's native file chooser."
+                else "Could not attach $rawMdName; the provider did not accept a Markdown file."
+            )
         }
     }
 
@@ -1436,6 +1472,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun attachMarkdownThroughNativeChooser(
+        tabId: String,
+        profile: com.multiai.browser.scraper.ScraperProfile,
+        filePath: String
+    ): Boolean {
+        val file = File(filePath).takeIf { it.exists() } ?: return false
+        return markdownFileChooserMutex.withLock {
+            val expectedPath = file.absolutePath
+            pendingMarkdownFileTabId = tabId
+            pendingMarkdownFilePath = expectedPath
+            try {
+                withTimeoutOrNull(6_000L) {
+                    while (pendingMarkdownFilePath == expectedPath) {
+                        val clickScript = HandoffInjector.buildClickFileInputScript(profile)
+                        val clickResult = webViewPool.evaluateJavascriptAsync(tabId, clickScript)
+                        val clicked = clickResult
+                            ?.let { parseEvalJsonObject(it)?.optBoolean("clicked", false) } == true
+                        if (!clicked) return@withTimeoutOrNull false
+                        val callbackDeadline = System.currentTimeMillis() + 1_200L
+                        while (pendingMarkdownFilePath == expectedPath &&
+                            System.currentTimeMillis() < callbackDeadline
+                        ) {
+                            delay(50L)
+                        }
+                        if (pendingMarkdownFilePath != expectedPath) return@withTimeoutOrNull true
+                        delay(200L)
+                    }
+                    true
+                } == true
+            } finally {
+                if (pendingMarkdownFilePath == expectedPath) {
+                    pendingMarkdownFilePath = null
+                    pendingMarkdownFileTabId = null
+                }
+            }
+        }
+    }
+
     private suspend fun extractTranscriptWithHydration(
         tabId: String,
         providerId: String,
@@ -1490,20 +1564,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         // Tier 2: SingleFile-style deep lazy-load hydration + chatgpt-exporter DOM-to-Markdown
         val startEval = webViewPool.evaluateJavascriptAsync(
             tabId,
-            TranscriptExtractor.buildScrollUpHydrationScript(18_000L)
+            TranscriptExtractor.buildScrollUpHydrationScript(90_000L)
         )
-        val fastExit = startEval?.let { parseEvalJsonObject(it)?.optBoolean("immediate", false) } == true
+        val startStatus = startEval?.let { parseEvalJsonObject(it) }
+        val fastExit = startStatus?.optBoolean("immediate", false) == true &&
+            startStatus.optBoolean("started", false)
         if (!fastExit) {
+            if (startStatus?.optBoolean("started", false) != true) {
+                throw IllegalStateException("Could not start full-history hydration; refusing to export a partial transcript.")
+            }
             val statusScript = TranscriptExtractor.buildHydrationStatusScript()
-            withTimeoutOrNull(18_500L) {
+            val hydrationStatus = withTimeoutOrNull(155_000L) {
                 while (true) {
                     delay(100L)
                     val statusRaw = webViewPool.evaluateJavascriptAsync(tabId, statusScript)
-                    val done = statusRaw?.let { parseEvalJsonObject(it)?.optBoolean("done", true) } ?: true
-                    if (done) return@withTimeoutOrNull true
+                    val status = statusRaw?.let { parseEvalJsonObject(it) }
+                    if (status?.optBoolean("done", false) == true) return@withTimeoutOrNull status
                 }
                 @Suppress("UNREACHABLE_CODE")
-                true
+                null
+            }
+            if (hydrationStatus?.optBoolean("historyBoundaryReached", false) != true ||
+                hydrationStatus?.optBoolean("virtualizedSweepComplete", false) != true
+            ) {
+                val reason = hydrationStatus?.optString("completionReason").orEmpty()
+                throw IllegalStateException(
+                    "Full-history hydration did not confirm the start of the conversation ($reason); refusing to export a partial transcript."
+                )
             }
         }
         val rawJsonResult = webViewPool.evaluateJavascriptAsync(
@@ -1558,7 +1645,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             currentUrl = targetTab.currentUrl
         )
 
-        viewModelScope.launch {
+        activeOperationJob = viewModelScope.launch {
             webViewPool.evaluateJavascriptAsync(
                 targetTab.tabId,
                 "window.__multiAiThresholdSuppressed = true;"
@@ -1591,46 +1678,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val settings = settingsRepository.getCurrent()
-                val webTabDelegate = object : WebTabSummarizerDelegate {
-                    override suspend fun summarizeViaWebTab(
-                        summarizerTabId: String,
-                        promptText: String,
-                        onProgress: (String) -> Unit
-                    ): String? {
-                        return summarizeViaWebTabPool(
-                            sourceTab = targetTab,
-                            summarizerTabId = summarizerTabId,
-                            inlinePromptText = promptText,
-                            fileAttachmentPromptText = promptText,
-                            transcriptMarkdownContent = "",
-                            fileName = CompressionService.WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME,
-                            preferFileAttachment = false,
-                            onProgress = onProgress
-                        )
-                    }
-
-                    override suspend fun summarizeViaWebTabWithTranscriptFile(
-                        summarizerTabId: String,
-                        inlinePromptText: String,
-                        fileAttachmentPromptText: String,
-                        transcriptMarkdownContent: String,
-                        fileName: String,
-                        preferFileAttachment: Boolean,
-                        onProgress: (String) -> Unit
-                    ): String? {
-                        return summarizeViaWebTabPool(
-                            sourceTab = targetTab,
-                            summarizerTabId = summarizerTabId,
-                            inlinePromptText = inlinePromptText,
-                            fileAttachmentPromptText = fileAttachmentPromptText,
-                            transcriptMarkdownContent = transcriptMarkdownContent,
-                            fileName = fileName,
-                            preferFileAttachment = preferFileAttachment,
-                            onProgress = onProgress
-                        )
-                    }
-                }
-
                 val compressionResult = try {
                     compressionService.compressTranscript(
                         markdownTranscript = transcript.markdownContent,
@@ -1640,7 +1687,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         hopNumber = hopNumber,
                         sourceProviderLabel = targetTab.customLabel,
                         sourceUrl = targetTab.currentUrl,
-                        webTabDelegate = webTabDelegate,
                         onProgress = { status ->
                             _uiState.update { it.copy(compressionStatusMessage = status) }
                         }
@@ -1649,7 +1695,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     throw e
                 } catch (e: Exception) {
                     val errorMsg = e.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "AI summarization failed. Check your API key, base URL, or Web-Tab login."
+                        ?: "API summarization failed. Check the enabled API profiles in Settings."
                     withContext(Dispatchers.IO) {
                         transcriptDao.insert(
                             ChatTranscriptEntity(
@@ -1758,7 +1804,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     _snackbarEvents.tryEmit(
-                        "Saved Hop #$hopNumber (${rawExport.fileName} & $handoffFileName)"
+                        "Saved Hop #$hopNumber (${rawExport.fileName} & $handoffFileName) · ${compressionResult.compressionModeLabel} succeeded"
                     )
                 } else {
                     _uiState.update {
@@ -1777,7 +1823,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     _snackbarEvents.tryEmit(
-                        "Saved 5-section summary ($handoffFileName) to Room"
+                        "Saved 5-section summary ($handoffFileName) · ${compressionResult.compressionModeLabel} succeeded"
                     )
                 }
             } catch (e: CancellationException) {
@@ -1798,354 +1844,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
                 _snackbarEvents.tryEmit("Extraction failed: $msg")
             } finally {
-                webViewPool.evaluateJavascriptAsync(
-                    targetTab.tabId,
-                    "window.__multiAiThresholdSuppressed = false;"
-                )
-                _uiState.update {
-                    it.copy(
-                        isExtracting = false,
-                        isCompressing = false,
-                        compressionStatusMessage = null
-                    )
-                }
-            }
-        }
-    }
-
-    private suspend fun summarizeViaWebTabPool(
-        sourceTab: TabUiState,
-        summarizerTabId: String,
-        inlinePromptText: String,
-        fileAttachmentPromptText: String,
-        transcriptMarkdownContent: String,
-        fileName: String,
-        preferFileAttachment: Boolean,
-        onProgress: (String) -> Unit
-    ): String = withContext(Dispatchers.Main) {
-        if (summarizerTabId == sourceTab.tabId) {
-            throw IllegalStateException(
-                "Web-Tab AI summarizer tab ($summarizerTabId) matches the active source tab. Pick a different AI tab or configure an External API key in Settings."
-            )
-        }
-        val sumTab = _uiState.value.tabs[summarizerTabId]
-            ?: throw IllegalStateException("Selected Web-Tab AI summarizer ($summarizerTabId) was not found.")
-
-        onProgress("Summarizing conversation with AI (preparing ${sumTab.customLabel})...")
-        webViewPool.setTabBusySummarizing(sumTab.tabId, true)
-        _uiState.update { state ->
-            val current = state.tabs[sumTab.tabId]
-            if (current != null) {
-                state.copy(tabs = state.tabs + (sumTab.tabId to current.copy(isBusySummarizing = true)))
-            } else {
-                state
-            }
-        }
-
-        var tempMdFile: File? = null
-        try {
-            webViewPool.getOrCreateAsync(
-                tabId = sumTab.tabId,
-                preset = sumTab.preset,
-                initialUrl = sumTab.currentUrl,
-                isDesktopMode = sumTab.isDesktopMode,
-                switchCookieIsolation = true,
-                protectedTabId = sourceTab.tabId
-            )
-            webViewPool.setTabBusySummarizing(sumTab.tabId, true)
-            syncPoolState()
-
-            val initialUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumTab.currentUrl
-            val initialProfile = scraperConfigRepository.getProfile(
-                providerId = sumTab.preset.id,
-                currentUrl = initialUrl
-            )
-            val readyCheckStartMs = System.currentTimeMillis()
-            val isReady = withTimeoutOrNull(15_000L) {
-                while (true) {
-                    val liveUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url
-                        ?: _uiState.value.tabs[sumTab.tabId]?.currentUrl
-                        ?: initialUrl
-                    val currentProfile = scraperConfigRepository.getProfile(
-                        providerId = sumTab.preset.id,
-                        currentUrl = liveUrl
-                    )
-                    val readyScript = HandoffInjector.buildReadyCheckScript(currentProfile)
-                    val tabLoading = _uiState.value.tabs[sumTab.tabId]?.isLoading == true
-                    val eval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, readyScript)
-                    val domReady = HandoffInjector.parseReadyCheckResult(eval)
-                    val waitedLongEnough = (System.currentTimeMillis() - readyCheckStartMs) >= 10_000L
-                    if (domReady && (!tabLoading || waitedLongEnough)) {
-                        return@withTimeoutOrNull true
+                withContext(NonCancellable) {
+                    try {
+                        webViewPool.evaluateJavascriptAsync(
+                            targetTab.tabId,
+                            TranscriptExtractor.buildCancelHydrationScript()
+                        )
+                    } catch (_: Exception) {
                     }
-                    delay(300L)
-                }
-                @Suppress("UNREACHABLE_CODE")
-                false
-            } ?: false
-            if (!isReady) {
-                throw IllegalStateException(
-                    "Timed out waiting for ${sumTab.customLabel} prompt box. Sign in to ${sumTab.customLabel} or use an External API key."
-                )
-            }
-
-            // Allow any post-load/redirect SPA hydration to settle before capturing baseline turns
-            delay(350L)
-
-            val sumUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url
-                ?: _uiState.value.tabs[sumTab.tabId]?.currentUrl
-                ?: initialProfile.hostPatterns.firstOrNull()?.let { "https://$it" }
-                ?: sumTab.currentUrl
-            val sumProfile = scraperConfigRepository.getProfile(
-                providerId = sumTab.preset.id,
-                currentUrl = sumUrl
-            )
-            val directBubbleScript = CompressionService.buildDirectAssistantBubbleReaderScript(sumProfile)
-            val baselineBubbleRaw = webViewPool.evaluateJavascriptAsync(sumTab.tabId, directBubbleScript)
-            val baselineBubbleResult = CompressionService.parseDirectAssistantBubblesResult(baselineBubbleRaw)
-            val extractionScript = TranscriptExtractor.buildExtractionScript(sumProfile)
-            val baselineRaw = webViewPool.evaluateJavascriptAsync(sumTab.tabId, extractionScript)
-            val baselineTranscript = withContext(Dispatchers.Default) {
-                TranscriptExtractor.parseEvaluateJavascriptResult(
-                    rawEvalResult = baselineRaw,
-                    providerId = sumTab.preset.id,
-                    providerLabel = sumTab.customLabel,
-                    fallbackUrl = sumUrl,
-                    fallbackTitle = sumTab.title
-                )
-            }
-            val initialTranscriptAssistantCount = baselineTranscript.messages.count {
-                it.role.equals("assistant", ignoreCase = true)
-            }
-            val initialAssistantCount = maxOf(baselineBubbleResult.bubbles.size, initialTranscriptAssistantCount)
-            val initialTotalCount = baselineTranscript.messages.size
-            val initialBubbleText = CompressionService.extractNewAssistantTextFromBubbles(
-                bubbles = baselineBubbleResult.bubbles
-            )
-            val initialLastAssistantText = initialBubbleText.ifBlank {
-                CompressionService.extractFinalTurnFromTranscript(baselineTranscript)
-            }
-
-            var effectivePromptText = inlinePromptText
-            var usedFileAttachment = false
-            if (preferFileAttachment && transcriptMarkdownContent.isNotBlank()) {
-                val hasInputScript = HandoffInjector.buildHasCompatibleFileInputScript(sumProfile)
-                val hasInputEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, hasInputScript)
-                val hasCompatibleFileInput = HandoffInjector.parseHasCompatibleFileInputResult(hasInputEval)
-                if (hasCompatibleFileInput) {
-                    val safeFileName = fileName.ifBlank { CompressionService.WEB_TAB_TEMP_TRANSCRIPT_FILE_NAME }
-                    tempMdFile = withContext(Dispatchers.IO) {
-                        transcriptExporter.writeTemporaryTranscriptFile(
-                            fileName = safeFileName,
-                            content = transcriptMarkdownContent
+                    try {
+                        webViewPool.evaluateJavascriptAsync(
+                            targetTab.tabId,
+                            "window.__multiAiThresholdSuppressed = false;"
+                        )
+                    } catch (_: Exception) {
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            isCompressing = false,
+                            compressionStatusMessage = null
                         )
                     }
-                    pendingSummarizerTempMdPath = tempMdFile?.absolutePath
-                    val attachScript = HandoffInjector.buildAttachMarkdownFileScript(
-                        profile = sumProfile,
-                        fileName = safeFileName,
-                        fileContent = transcriptMarkdownContent
-                    )
-                    val attachEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, attachScript)
-                    val attachResult = HandoffInjector.parseAttachmentResult(attachEval)
-                    if (attachResult.inputMatched || attachResult.pasteHandled) {
-                        usedFileAttachment = true
-                        effectivePromptText = fileAttachmentPromptText
-                        onProgress("Attached $safeFileName — sending summary prompt to ${sumTab.customLabel}...")
-                        delay(450L)
-                    } else {
-                        pendingSummarizerTempMdPath = null
-                    }
+                    activeOperationJob = null
                 }
-            }
-
-            if (!usedFileAttachment) {
-                onProgress("Summarizing conversation with AI (${sumTab.customLabel})...")
-            }
-            val injectScript = HandoffInjector.buildInjectPromptScript(sumProfile, effectivePromptText)
-            val injectEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, injectScript)
-            val injectParsed = HandoffInjector.parseInjectionResult(injectEval)
-            if (!injectParsed.injected) {
-                throw IllegalStateException(
-                    "Failed to inject summarization prompt into ${sumTab.customLabel} (${injectParsed.reason ?: "selector mismatch"})."
-                )
-            }
-
-            delay(220L)
-            val submitScript = CompressionService.buildClickSubmitScript(sumProfile)
-            var submitEval: String? = null
-            var submitParsed: JSONObject? = null
-            var submitted = false
-            val maxSubmitAttempts = if (usedFileAttachment) 12 else 6
-            for (attempt in 1..maxSubmitAttempts) {
-                submitEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, submitScript)
-                submitParsed = submitEval?.let { parseEvalJsonObject(it) }
-                submitted = submitParsed?.optBoolean("submitted", false) == true
-                if (submitted) break
-                if (attempt < maxSubmitAttempts) {
-                    delay(if (usedFileAttachment) 350L else 300L)
-                }
-            }
-            if (!submitted) {
-                val disabledHint = if (submitParsed?.optBoolean("disabledSendFound", false) == true) {
-                    " Send button remained disabled."
-                } else {
-                    ""
-                }
-                throw IllegalStateException("Could not click Send in ${sumTab.customLabel}.$disabledHint")
-            }
-
-            val streamingScript = CompressionService.buildCheckStreamingScript()
-            var lastDetectedTurns = initialAssistantCount
-            var lastTurnChars = initialLastAssistantText.length
-            var lastStreamingActive = false
-            var lastMatchedSentPrompt = false
-            var effectiveInitialTurnCount = initialAssistantCount
-
-            val responseText = withTimeoutOrNull(120_000L) {
-                var lastObservedLength = -1
-                var lastLengthChangedAtMs = System.currentTimeMillis()
-                while (true) {
-                    delay(1_000L)
-                    val activeUrlNow = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumUrl
-                    val activeProfileNow = if (activeUrlNow == sumUrl) {
-                        sumProfile
-                    } else {
-                        scraperConfigRepository.getProfile(sumTab.preset.id, activeUrlNow)
-                    }
-                    val pollDirectBubbleScript = if (activeProfileNow.providerId == sumProfile.providerId) {
-                        directBubbleScript
-                    } else {
-                        CompressionService.buildDirectAssistantBubbleReaderScript(activeProfileNow)
-                    }
-
-                    val streamingEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, streamingScript)
-                    val isStreaming = streamingEval?.let {
-                        parseEvalJsonObject(it)?.optBoolean("streaming", false)
-                    } == true
-
-                    val bubbleEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, pollDirectBubbleScript)
-                    val bubbleResult = CompressionService.parseDirectAssistantBubblesResult(bubbleEval)
-                    val directCombinedText = CompressionService.extractNewAssistantTextFromBubbles(
-                        bubbles = bubbleResult.bubbles,
-                        baselineBubbles = baselineBubbleResult.bubbles,
-                        sentPromptText = effectivePromptText
-                    )
-
-                    var latestTurnText = directCombinedText
-                    var currentTurnCount = bubbleResult.bubbles.size
-                    effectiveInitialTurnCount = initialAssistantCount
-
-                    if (latestTurnText.isBlank()) {
-                        val pollExtractionScript = if (activeProfileNow.providerId == sumProfile.providerId) {
-                            extractionScript
-                        } else {
-                            TranscriptExtractor.buildExtractionScript(activeProfileNow)
-                        }
-                        val turnEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, pollExtractionScript)
-                        val extractedTranscript = withContext(Dispatchers.Default) {
-                            TranscriptExtractor.parseEvaluateJavascriptResult(
-                                rawEvalResult = turnEval,
-                                providerId = sumTab.preset.id,
-                                providerLabel = sumTab.customLabel,
-                                fallbackUrl = activeUrlNow,
-                                fallbackTitle = sumTab.title
-                            )
-                        }
-                        val assistantTurns = extractedTranscript.messages.filter {
-                            it.role.equals("assistant", ignoreCase = true)
-                        }
-                        val transcriptTurnText = CompressionService.extractFinalTurnFromTranscript(
-                            transcript = extractedTranscript,
-                            sentPromptText = effectivePromptText,
-                            baselineTurnCount = if (activeUrlNow == sumUrl) initialTotalCount else 0
-                        )
-                        if (transcriptTurnText.isNotBlank()) {
-                            latestTurnText = transcriptTurnText
-                        }
-                        val useTotalFallback = assistantTurns.isEmpty() &&
-                            (extractedTranscript.usedHeuristicFallback || extractedTranscript.messages.size > 1)
-                        currentTurnCount = if (useTotalFallback) {
-                            extractedTranscript.messages.size
-                        } else {
-                            maxOf(bubbleResult.bubbles.size, assistantTurns.size)
-                        }
-                        effectiveInitialTurnCount = if (useTotalFallback) {
-                            initialTotalCount
-                        } else {
-                            initialAssistantCount
-                        }
-                    }
-
-                    val evaluation = CompressionService.evaluateWebTabResponseCompletion(
-                        initialTurnCount = effectiveInitialTurnCount,
-                        currentTurnCount = currentTurnCount,
-                        latestAssistantText = latestTurnText,
-                        isStreaming = isStreaming,
-                        lastObservedLength = lastObservedLength,
-                        lastLengthChangedAtMs = lastLengthChangedAtMs,
-                        nowMs = System.currentTimeMillis(),
-                        minReplyChars = 100,
-                        stabilityWindowMs = 2_500L,
-                        initialLastAssistantText = initialLastAssistantText,
-                        sentPromptText = effectivePromptText
-                    )
-                    lastObservedLength = evaluation.nextLastLength
-                    lastLengthChangedAtMs = evaluation.nextLastChangedAtMs
-                    lastDetectedTurns = currentTurnCount
-                    lastTurnChars = latestTurnText.trim().length
-                    lastStreamingActive = isStreaming
-                    lastMatchedSentPrompt = evaluation.matchesSentPrompt
-
-                    if (evaluation.shouldReturnNow && !evaluation.extractedReply.isNullOrBlank()) {
-                        return@withTimeoutOrNull evaluation.extractedReply
-                    }
-                }
-                @Suppress("UNREACHABLE_CODE")
-                null
-            }
-            if (responseText.isNullOrBlank()) {
-                val diagnostics = CompressionService.formatWebTabDiagnosticSummary(
-                    targetTabLabel = sumTab.customLabel,
-                    initialTurns = effectiveInitialTurnCount,
-                    detectedTurns = lastDetectedTurns,
-                    lastTurnChars = lastTurnChars,
-                    streamingActive = lastStreamingActive,
-                    matchesSentPrompt = lastMatchedSentPrompt
-                )
-                throw IllegalStateException(
-                    "${sumTab.customLabel} timed out before finishing the summary response ($diagnostics)."
-                )
-            }
-            responseText
-        } finally {
-            withContext(NonCancellable) {
-                pendingSummarizerTempMdPath = null
-                withContext(Dispatchers.IO) {
-                    runCatching { tempMdFile?.delete() }
-                }
-                val currentActiveTab = _uiState.value.activeTab ?: sourceTab
-                // Restore the active foreground tab's CookieManager session BEFORE clearing
-                // busy-summarizer state so lifecycle sync keeps the foreground tab resumed.
-                webViewPool.getOrCreateAsync(
-                    tabId = currentActiveTab.tabId,
-                    preset = currentActiveTab.preset,
-                    initialUrl = currentActiveTab.currentUrl,
-                    isDesktopMode = currentActiveTab.isDesktopMode,
-                    switchCookieIsolation = true,
-                    protectedTabId = currentActiveTab.tabId
-                )
-                webViewPool.setTabBusySummarizing(sumTab.tabId, false)
-                _uiState.update { state ->
-                    val current = state.tabs[sumTab.tabId]
-                    if (current != null) {
-                        state.copy(tabs = state.tabs + (sumTab.tabId to current.copy(isBusySummarizing = false)))
-                    } else {
-                        state
-                    }
-                }
-                webViewPool.syncTabVisibilityAndLifecycle(_uiState.value.activeTabId)
-                syncPoolState()
             }
         }
     }
@@ -2176,17 +1898,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun ensureTabInitializedAsync(tabId: String) {
         val tab = _uiState.value.tabs[tabId] ?: return
         webViewPool.getOrCreateAsync(
-            tabId = tab.tabId,
-            preset = tab.preset,
-            initialUrl = tab.currentUrl,
-            isDesktopMode = tab.isDesktopMode
-        )
-        syncPoolState()
-    }
-
-    private fun ensureTabInitialized(tabId: String) {
-        val tab = _uiState.value.tabs[tabId] ?: return
-        webViewPool.getOrCreate(
             tabId = tab.tabId,
             preset = tab.preset,
             initialUrl = tab.currentUrl,
@@ -2428,9 +2139,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override fun onQuotaLimitDetected(tabId: String, reason: String) {
         val stateNow = _uiState.value
         val tab = stateNow.tabs[tabId] ?: return
-        if (tabId != stateNow.activeTabId &&
-            (tab.isBusySummarizing || webViewPool.isTabBusySummarizing(tabId))
-        ) {
+        if (tabId != stateNow.activeTabId) {
             return
         }
         val profile = scraperConfigRepository.getProfile(tab.preset.id)
@@ -2503,8 +2212,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override fun onLongChatThresholdExceeded(tabId: String, charCount: Int) {
         val currentState = _uiState.value
         if (tabId != currentState.activeTabId ||
-            webViewPool.isTabBusySummarizing(tabId) ||
-            currentState.tabs[tabId]?.isBusySummarizing == true ||
             currentState.isExtracting ||
             currentState.isCompressing ||
             currentState.isInjectingHandoff ||
@@ -2620,24 +2327,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onShowFileChooser(
+        tabId: String,
         filePathCallback: ValueCallback<Array<Uri>>?,
         fileChooserParams: WebChromeClient.FileChooserParams?
     ): Boolean {
         val acceptsMarkdown = HandoffInjector.isFileChooserCompatibleWithMarkdown(
             fileChooserParams?.acceptTypes
         )
-        val summarizerMdUri = pendingSummarizerTempMdPath?.let { getShareableRawMdUri(it) }
-        if (acceptsMarkdown && summarizerMdUri != null) {
-            pendingSummarizerTempMdPath = null
-            filePathCallback?.onReceiveValue(arrayOf(summarizerMdUri))
+        val pendingPath = pendingMarkdownFilePath.takeIf { pendingMarkdownFileTabId == tabId }
+        val summarizerMdUri = pendingPath?.let { getShareableRawMdUri(it) }
+        if (acceptsMarkdown && summarizerMdUri != null && filePathCallback != null) {
+            filePathCallback.onReceiveValue(arrayOf(summarizerMdUri))
+            pendingMarkdownFilePath = null
+            pendingMarkdownFileTabId = null
+            _uiState.update { it.copy(autoAttachRawMdOnFileChooser = false) }
             return true
         }
         val banner = _uiState.value.activeHandoffBanner
         val shareableUri = banner?.let { getShareableRawMdUri(it.event.rawTranscriptPath) }
-        if (banner != null && acceptsMarkdown && shareableUri != null) {
+        if (banner != null && banner.targetTabId == tabId && acceptsMarkdown && shareableUri != null && filePathCallback != null) {
             if (_uiState.value.autoAttachRawMdOnFileChooser) {
                 _uiState.update { it.copy(autoAttachRawMdOnFileChooser = false) }
-                filePathCallback?.onReceiveValue(arrayOf(shareableUri))
+                filePathCallback.onReceiveValue(arrayOf(shareableUri))
                 _snackbarEvents.tryEmit("Auto-attached ${banner.rawFileName} via FileProvider")
                 return true
             }
@@ -2663,6 +2374,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         persistSessionJob?.cancel()
         activeInjectionJob?.cancel()
+        activeOperationJob?.cancel()
+        compressionService.cancelActiveRequests()
+        pendingMarkdownFilePath = null
+        pendingMarkdownFileTabId = null
         heldFilePathCallback?.onReceiveValue(null)
         pendingAudioPermissionRequest?.deny()
         webViewPool.destroyAll()
