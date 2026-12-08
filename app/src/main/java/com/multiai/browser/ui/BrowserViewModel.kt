@@ -44,6 +44,7 @@ import com.multiai.browser.scraper.ConnectionTestResult
 import com.multiai.browser.scraper.HandoffInjector
 import com.multiai.browser.scraper.ScraperConfigRepository
 import com.multiai.browser.scraper.TranscriptExtractor
+import com.multiai.browser.scraper.ChunkedTranscriptBridge
 import com.multiai.browser.webview.WebViewEventListener
 import com.multiai.browser.webview.WebViewPool
 import kotlinx.coroutines.CancellationException
@@ -106,6 +107,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val transcriptDao = database.chatTranscriptDao()
     private val topicDao = database.topicDao()
     private val transcriptExporter = TranscriptExporter(application.applicationContext)
+    private val chunkedTranscriptBridge = ChunkedTranscriptBridge()
     val webViewPool = WebViewPool(
         appContext = application.applicationContext,
         scraperConfigRepository = scraperConfigRepository,
@@ -838,7 +840,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun reinjectSavedTranscriptIntoActiveTab(transcript: ChatTranscriptEntity) {
         val activeTab = _uiState.value.activeTab
-        val brief = transcript.handoffBriefContent?.takeIf { it.isNotBlank() } ?: transcript.markdownContent
+        val transcriptContent = if (transcript.transcriptFilePath.isNotBlank()) {
+            runCatching { File(transcript.transcriptFilePath).readText(Charsets.UTF_8) }.getOrElse { "" }
+        } else {
+            ""
+        }
+        val brief = transcript.handoffBriefContent?.takeIf { it.isNotBlank() }
+            ?: transcriptContent.take(2000).ifBlank { transcript.previewText }
         val rawFileName = File(transcript.rawTranscriptPath).name.ifBlank { "transcript.md" }
         val profile = scraperConfigRepository.getProfile(
             providerId = activeTab.preset.id,
@@ -867,7 +875,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun copySavedBrief(transcript: ChatTranscriptEntity) {
-        val text = transcript.handoffBriefContent?.takeIf { it.isNotBlank() } ?: transcript.markdownContent
+        val transcriptContent = if (transcript.transcriptFilePath.isNotBlank()) {
+            runCatching { File(transcript.transcriptFilePath).readText(Charsets.UTF_8) }.getOrElse { "" }
+        } else {
+            ""
+        }
+        val text = transcript.handoffBriefContent?.takeIf { it.isNotBlank() }
+            ?: transcriptContent.ifBlank { transcript.previewText }
         val app = getApplication<Application>()
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Saved Brief (${transcript.providerLabel})", text))
@@ -881,7 +895,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
         val launcher = launchCreateMarkdownDocument
         if (launcher != null) {
-            launcher.invoke(suggestedName, transcript.markdownContent)
+            val content = if (transcript.transcriptFilePath.isNotBlank()) {
+                runCatching { File(transcript.transcriptFilePath).readText(Charsets.UTF_8) }.getOrElse { transcript.previewText }
+            } else {
+                transcript.previewText
+            }
+            launcher.invoke(suggestedName, content)
             return
         }
         val contentUri = getShareableRawMdUri(transcript.rawTranscriptPath)
@@ -996,11 +1015,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     timestampMs = timestampMs
                 )
 
-                val rawExport = withContext(Dispatchers.IO) {
-                    transcriptExporter.exportMarkdown(
-                        markdownContent = transcript.markdownContent,
-                        timestampMs = timestampMs
+                val rawExport = if (transcript.transcriptFilePath.isNotBlank()) {
+                    // Chunked bridge already wrote the file; build a compatible ExportResult.
+                    com.multiai.browser.data.export.ExportResult(
+                        fileName = java.io.File(transcript.transcriptFilePath).name,
+                        internalFilePath = transcript.transcriptFilePath,
+                        publicDownloadUri = null
                     )
+                } else {
+                    withContext(Dispatchers.IO) {
+                        transcriptExporter.exportMarkdown(
+                            markdownContent = transcript.markdownContent,
+                            timestampMs = timestampMs
+                        )
+                    }
                 }
 
                 withContext(Dispatchers.IO) {
@@ -1012,7 +1040,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             pageTitle = transcript.pageTitle,
                             messageCount = transcript.messages.size,
                             codeBlockCount = transcript.codeBlockCount,
-                            markdownContent = transcript.markdownContent,
+                            transcriptFilePath = rawExport.internalFilePath,
+                            previewText = transcript.previewText.ifBlank { transcript.markdownContent.take(500) },
                             rawTranscriptPath = rawExport.internalFilePath,
                             handoffBriefPath = null,
                             handoffBriefContent = null,
@@ -1031,7 +1060,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
                 val launcher = launchCreateMarkdownDocument
                 if (launcher != null) {
-                    launcher.invoke(suggestedName, transcript.markdownContent)
+                    // Read from disk — avoids holding the entire markdown in memory twice.
+                    val content = withContext(Dispatchers.IO) {
+                        runCatching { File(rawExport.internalFilePath).readText(Charsets.UTF_8) }
+                            .getOrElse { transcript.markdownContent }
+                    }
+                    launcher.invoke(suggestedName, content)
                 } else {
                     _snackbarEvents.tryEmit("Saved ${rawExport.fileName} to Downloads")
                 }
@@ -1595,16 +1629,42 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         val rawJsonResult = webViewPool.evaluateJavascriptAsync(
             tabId,
-            TranscriptExtractor.buildExtractionScript(profile)
+            TranscriptExtractor.buildExtractionStoreScript(profile)
         )
+        // Extract metadata (title, url, message count) via a lightweight bridge call —
+        // avoids returning the large markdown string over the Binder IPC.
+        val metaRaw = webViewPool.evaluateJavascriptAsync(
+            tabId,
+            TranscriptExtractor.buildMetadataScript()
+        )
+        // Stream the markdown to disk in 48 KB chunks via @JavascriptInterface bridge.
+        val sessionId = "transcript_${timestampMs}"
+        val destPath = java.io.File(
+            getApplication<Application>().filesDir,
+            "transcripts/transcript_${timestampMs}.md"
+        ).absolutePath
+        withContext(Dispatchers.IO) {
+            chunkedTranscriptBridge.startSession(sessionId, destPath)
+        }
+        webViewPool.addJavascriptInterface(tabId, chunkedTranscriptBridge, "ChunkedTranscriptBridge")
+        webViewPool.evaluateJavascriptAsync(
+            tabId,
+            TranscriptExtractor.buildChunkedDeliveryScript(sessionId)
+        )
+        val (transcriptFilePath, previewText) = withContext(Dispatchers.IO) {
+            chunkedTranscriptBridge.awaitCompletion(sessionId)
+        }
+        webViewPool.removeJavascriptInterface(tabId, "ChunkedTranscriptBridge")
         withContext(Dispatchers.Default) {
             TranscriptExtractor.parseEvaluateJavascriptResult(
-                rawEvalResult = rawJsonResult,
+                rawEvalResult = metaRaw,
                 providerId = providerId,
                 providerLabel = providerLabel,
                 fallbackUrl = fallbackUrl,
                 fallbackTitle = fallbackTitle,
-                timestampMs = timestampMs
+                timestampMs = timestampMs,
+                overrideTranscriptFilePath = transcriptFilePath,
+                overridePreviewText = previewText
             )
         }
     }
@@ -1661,11 +1721,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     timestampMs = timestampMs
                 )
 
-                val rawExport = withContext(Dispatchers.IO) {
-                    transcriptExporter.exportMarkdown(
-                        markdownContent = transcript.markdownContent,
-                        timestampMs = timestampMs
+                val rawExport = if (transcript.transcriptFilePath.isNotBlank()) {
+                    com.multiai.browser.data.export.ExportResult(
+                        fileName = java.io.File(transcript.transcriptFilePath).name,
+                        internalFilePath = transcript.transcriptFilePath,
+                        publicDownloadUri = null
                     )
+                } else {
+                    withContext(Dispatchers.IO) {
+                        transcriptExporter.exportMarkdown(
+                            markdownContent = transcript.markdownContent,
+                            timestampMs = timestampMs
+                        )
+                    }
+                }
+
+                // For compression, read markdown from disk if the chunked bridge wrote it.
+                val markdownForCompression = if (transcript.transcriptFilePath.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        java.io.File(transcript.transcriptFilePath).readText(Charsets.UTF_8)
+                    }
+                } else {
+                    transcript.markdownContent
                 }
 
                 _uiState.update {
@@ -1680,7 +1757,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val settings = settingsRepository.getCurrent()
                 val compressionResult = try {
                     compressionService.compressTranscript(
-                        markdownTranscript = transcript.markdownContent,
+                        markdownTranscript = markdownForCompression,
                         settings = settings,
                         previousHandoffBrief = priorBrief,
                         chainId = chainId,
@@ -1705,7 +1782,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 pageTitle = transcript.pageTitle,
                                 messageCount = transcript.messages.size,
                                 codeBlockCount = transcript.codeBlockCount,
-                                markdownContent = transcript.markdownContent,
+                                transcriptFilePath = rawExport.internalFilePath,
+                                previewText = transcript.previewText.ifBlank { transcript.markdownContent.take(500) },
                                 rawTranscriptPath = rawExport.internalFilePath,
                                 handoffBriefPath = null,
                                 handoffBriefContent = null,
@@ -1754,7 +1832,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             pageTitle = transcript.pageTitle,
                             messageCount = transcript.messages.size,
                             codeBlockCount = transcript.codeBlockCount,
-                            markdownContent = transcript.markdownContent,
+                            transcriptFilePath = rawExport.internalFilePath,
+                            previewText = transcript.previewText.ifBlank { transcript.markdownContent.take(500) },
                             rawTranscriptPath = rawExport.internalFilePath,
                             handoffBriefPath = handoffBriefPath,
                             handoffBriefContent = handoffBriefContent,
@@ -1773,7 +1852,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     sourceProviderId = transcript.providerId,
                     sourceProviderLabel = targetTab.customLabel,
                     rawTranscriptPath = rawExport.internalFilePath,
-                    rawTranscriptCharCount = transcript.markdownContent.length,
+                    rawTranscriptCharCount = markdownForCompression.length,
                     handoffBriefPath = handoffBriefPath,
                     handoffBriefContent = handoffBriefContent,
                     chunkCount = chunkCount,

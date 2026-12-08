@@ -180,9 +180,12 @@ class TranscriptExtractorTest {
     @Test
     fun deepScrollHydrationScriptEnforcesMutationObserverAndSpinnerSettling() {
         val hydrator = TranscriptExtractor.buildScrollUpHydrationScript()
-        assertTrue(hydrator.contains("maxIterations: 25"))
+        assertTrue(hydrator.contains("maxIterations: 200"))
         assertTrue(hydrator.contains("1800"))
-        assertTrue(hydrator.contains("consecutiveStableCycles >= 3"))
+        assertTrue(hydrator.contains("topStableCycles >= 8"))
+        assertTrue(hydrator.contains("historyBoundaryReached"))
+        assertTrue(hydrator.contains("scroll_container_missing_for_long_history"))
+        assertTrue(hydrator.contains("hydration_limit_without_history_boundary"))
         assertTrue(hydrator.contains("MutationObserver"))
         assertTrue(hydrator.contains("WheelEvent"))
         assertTrue(hydrator.contains("[role=\"progressbar\"], mat-spinner, .loading"))
@@ -684,6 +687,146 @@ class TranscriptExtractorTest {
         assertTrue(ScraperConfigRepository.matchesHostPattern("https://aistudio.google.com/prompts/new", "aistudio.google.com"))
         assertFalse(ScraperConfigRepository.matchesHostPattern("https://accounts.google.com/o/oauth2/auth", "gemini.google.com"))
         assertFalse(ScraperConfigRepository.matchesHostPattern("https://chatgpt.com/c/123?next=https://gemini.google.com", "gemini.google.com"))
+    }
+
+    @Test
+    fun chunkedDeliveryScriptContainsSessionIdAndChunkCalls() {
+        val script = TranscriptExtractor.buildChunkedDeliveryScript("sess_123", chunkSize = 49_152)
+        assertTrue(script.contains("sess_123"))
+        assertTrue(script.contains("ChunkedTranscriptBridge.onChunk"))
+        assertTrue(script.contains("ChunkedTranscriptBridge.onComplete"))
+        assertTrue(script.contains("ChunkedTranscriptBridge.onError"))
+        assertTrue(script.contains("window.__multiAiLastExtractedMarkdown"))
+        assertTrue(script.contains("TextEncoder"))
+        assertTrue(script.contains("49152"))
+    }
+
+    @Test
+    fun extractionStoreScriptStoresMarkdownAndMeta() {
+        val profile = ScraperProfile(
+            providerId = "chatgpt",
+            displayName = "ChatGPT",
+            hostPatterns = listOf("chatgpt.com"),
+            messageTurnSelector = "article[data-testid^='conversation-turn-']",
+            userMessageSelector = "[data-message-author-role='user']",
+            assistantMessageSelector = "[data-message-author-role='assistant']",
+            codeBlockSelector = "pre code, pre",
+            stripSelectors = listOf("button")
+        )
+        val script = TranscriptExtractor.buildExtractionStoreScript(profile)
+        assertTrue(script.contains("window.__multiAiLastExtractedMarkdown"))
+        assertTrue(script.contains("window.__multiAiLastExtractedMeta"))
+        assertTrue(script.contains("messageCount"))
+        assertTrue(script.contains("codeBlockCount"))
+        assertTrue(script.contains("extractionTier"))
+        assertTrue(script.contains("stored: true"))
+        // The inner extraction script must still be present
+        assertTrue(script.contains("document.querySelector('main')"))
+    }
+
+    @Test
+    fun metadataScriptReadsFromWindowGlobals() {
+        val script = TranscriptExtractor.buildMetadataScript()
+        assertTrue(script.contains("window.__multiAiLastExtractedMarkdown"))
+        assertTrue(script.contains("window.__multiAiLastExtractedMeta"))
+        assertTrue(script.contains("markdownByteLength"))
+        assertTrue(script.contains("messageCount"))
+        assertTrue(script.contains("codeBlockCount"))
+        assertTrue(script.contains("extractionTier"))
+    }
+
+    @Test
+    fun parseEvaluateJavascriptResultAcceptsOverrideFilePath() {
+        // When called with overrides (chunked path), markdownContent is still populated
+        // from whatever messages the metadata JSON carries, and the new fields are set.
+        val metaJson = """
+            {
+              "title": "Large Chat",
+              "url": "https://chatgpt.com/c/abc",
+              "messageCount": 0,
+              "codeBlockCount": 2,
+              "usedHeuristicFallback": false,
+              "extractionTier": "dom_hydrated",
+              "markdownByteLength": 4000000
+            }
+        """.trimIndent()
+        val parsed = TranscriptExtractor.parseEvaluateJavascriptResult(
+            rawEvalResult = metaJson,
+            providerId = "chatgpt",
+            providerLabel = "ChatGPT",
+            fallbackUrl = "https://chatgpt.com",
+            fallbackTitle = "ChatGPT",
+            overrideTranscriptFilePath = "/data/data/com.multiai.browser/files/transcripts/transcript_1234.md",
+            overridePreviewText = "# Large Chat\n\n- **Provider**: ChatGPT"
+        )
+        assertTrue(parsed.transcriptFilePath == "/data/data/com.multiai.browser/files/transcripts/transcript_1234.md")
+        assertTrue(parsed.previewText.startsWith("# Large Chat"))
+        assertTrue(parsed.codeBlockCount == 2)
+        assertTrue(parsed.extractionTier == "dom_hydrated")
+        assertTrue(parsed.pageTitle == "Large Chat")
+    }
+
+    @Test
+    fun chunkedTranscriptBridgeWritesChunksAndSignalsCompletion() {
+        val bridge = com.multiai.browser.scraper.ChunkedTranscriptBridge()
+        val tmpFile = java.io.File.createTempFile("test_transcript", ".md")
+        try {
+            val sessionId = "test_sess_1"
+            bridge.startSession(sessionId, tmpFile.absolutePath)
+            // Simulate JS bridge calls on a background thread
+            val thread = Thread {
+                bridge.onChunk(sessionId, 0, 2, "# Hello\n\n")
+                bridge.onChunk(sessionId, 1, 2, "Second chunk.")
+                bridge.onComplete(sessionId, 2)
+            }
+            thread.start()
+            val (path, preview) = bridge.awaitCompletion(sessionId, timeoutMs = 5_000L)
+            assertTrue(path == tmpFile.absolutePath)
+            assertTrue(preview.contains("# Hello"))
+            val content = tmpFile.readText(Charsets.UTF_8)
+            assertTrue(content.contains("# Hello"))
+            assertTrue(content.contains("Second chunk."))
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun chunkedTranscriptBridgePreviewCapAt500Chars() {
+        val bridge = com.multiai.browser.scraper.ChunkedTranscriptBridge()
+        val tmpFile = java.io.File.createTempFile("test_preview", ".md")
+        try {
+            val sessionId = "test_preview_sess"
+            bridge.startSession(sessionId, tmpFile.absolutePath)
+            val longChunk = "A".repeat(600)
+            bridge.onChunk(sessionId, 0, 1, longChunk)
+            bridge.onComplete(sessionId, 1)
+            val (_, preview) = bridge.awaitCompletion(sessionId, timeoutMs = 5_000L)
+            assertTrue(preview.length <= 500)
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun chunkedTranscriptBridgeErrorPathSignalsException() {
+        val bridge = com.multiai.browser.scraper.ChunkedTranscriptBridge()
+        val tmpFile = java.io.File.createTempFile("test_error", ".md")
+        try {
+            val sessionId = "test_error_sess"
+            bridge.startSession(sessionId, tmpFile.absolutePath)
+            bridge.onError(sessionId, "js_exception_test")
+            var threw = false
+            try {
+                bridge.awaitCompletion(sessionId, timeoutMs = 5_000L)
+            } catch (e: RuntimeException) {
+                threw = true
+                assertTrue(e.message?.contains("js_exception_test") == true)
+            }
+            assertTrue(threw)
+        } finally {
+            tmpFile.delete()
+        }
     }
 }
 

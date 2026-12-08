@@ -58,6 +58,7 @@ interface WebViewEventListener {
     fun onWebViewEvicted(tabId: String, savedUrl: String)
 
     fun onShowFileChooser(
+        tabId: String,
         filePathCallback: ValueCallback<Array<Uri>>?,
         fileChooserParams: WebChromeClient.FileChooserParams?
     ): Boolean
@@ -103,7 +104,6 @@ class WebViewPool(
     private val activePopups = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
     private val closedPopups = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
     private val blockedHostsByTab = ConcurrentHashMap<String, MutableSet<String>>()
-    private val busySummarizingTabIds = ConcurrentHashMap.newKeySet<String>()
     val sessionIsolationManager = SessionIsolationManager(appContext)
     private var activeSlotId: String? = null
     private var darkModeEnabled: Boolean = true
@@ -173,104 +173,19 @@ class WebViewPool(
         created
     }
 
-    fun getOrCreate(
-        tabId: String,
-        preset: AiPreset,
-        initialUrl: String = preset.homeUrl,
-        isDesktopMode: Boolean = false,
-        switchCookieIsolation: Boolean = true,
-        protectedTabId: String? = null
-    ): WebView {
-        if (instances.isEmpty()) {
-            sessionIsolationManager.tryConfigureProcessDataDirectorySuffix("multiai_pool")
-        }
-        destroyedTabIds.remove(tabId)
-        if (switchCookieIsolation) {
-            activateSlotIsolation(
-                targetTabId = tabId,
-                targetPreset = preset,
-                updateActiveSlot = (protectedTabId == null),
-                protectedTabId = protectedTabId
-            )
-        }
-        tabPresets[tabId] = preset
-        tabDesktopModes[tabId] = isDesktopMode
-        if (initialUrl.isNotBlank()) {
-            tabLastKnownUrls.putIfAbsent(tabId, initialUrl)
-        }
-
-        val existing = instances[tabId]
-        if (existing != null) {
-            configureCookies(existing)
-            if (switchCookieIsolation) {
-                val liveUrl = existing.url?.takeIf { it.isNotBlank() && it != "about:blank" } ?: initialUrl
-                applyPendingWebStorageRestore(tabId, existing, liveUrl)
-            }
-            touchLru(tabId)
-            syncTabVisibilityAndLifecycle(protectedTabId ?: tabId)
-            return existing
-        }
-
-        evictOldestIfNeeded(incomingTabId = tabId, protectedTabId = protectedTabId)
-
-        val created = createConfiguredWebView(
-            tabId = tabId,
-            preset = preset,
-            initialUrl = initialUrl,
-            isDesktopMode = isDesktopMode
-        )
-        instances[tabId] = created
-        touchLru(tabId)
-        syncTabVisibilityAndLifecycle(protectedTabId ?: tabId)
-        return created
-    }
-
-    fun setTabBusySummarizing(tabId: String, busy: Boolean) {
-        if (busy) {
-            busySummarizingTabIds.add(tabId)
-            val webView = instances[tabId] ?: return
-            val resumeAction = Runnable {
-                if (!destroyedTabIds.contains(tabId) && instances[tabId] === webView) {
-                    pausedTabIds.remove(tabId)
-                    runCatching {
-                        webView.resumeTimers()
-                        webView.onResume()
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        runCatching {
-                            webView.setRendererPriorityPolicy(
-                                WebView.RENDERER_PRIORITY_IMPORTANT,
-                                true
-                            )
-                        }
-                    }
-                }
-            }
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                resumeAction.run()
-            } else {
-                webView.post(resumeAction)
-            }
-        } else {
-            busySummarizingTabIds.remove(tabId)
-            syncTabVisibilityAndLifecycle(activeSlotId ?: tabId)
-        }
-    }
-
-    fun isTabBusySummarizing(tabId: String): Boolean = busySummarizingTabIds.contains(tabId)
-
     /**
      * Hermit / NativeAlpha lifecycle pattern:
      * Pauses background WebViews retained inside the 2-slot LRU pool via per-instance [WebView.onPause]
      * (without calling process-global pauseTimers), stopping idle CPU/battery drain while keeping
      * the live DOM & scroll position intact with zero page reload on return via [WebView.onResume].
-     * Tabs marked busy summarizing remain active (`onResume()`) so background AI streaming never freezes.
+     * Only the selected account tab stays resumed. Background tabs keep their live DOM and scroll
+     * position while pausing timers and media to reduce idle CPU and battery use.
      */
     fun syncTabVisibilityAndLifecycle(activeTabId: String) {
         instances.forEach { (tabId, webView) ->
-            if (shouldKeepWebViewActive(tabId, activeTabId, busySummarizingTabIds)) {
+            if (tabId == activeTabId) {
                 val wasPaused = pausedTabIds.remove(tabId)
-                if (wasPaused || busySummarizingTabIds.contains(tabId)) {
+                if (wasPaused) {
                     webView.resumeTimers()
                     webView.onResume()
                 }
@@ -304,11 +219,7 @@ class WebViewPool(
     fun isTabDestroyed(tabId: String): Boolean = destroyedTabIds.contains(tabId)
 
     fun evictBackgroundTabsOnLowMemory() {
-        val victims = selectLowMemoryEvictionVictims(
-            lruOrder = lruOrder,
-            activeSlotId = activeSlotId,
-            busySummarizingTabIds = busySummarizingTabIds
-        )
+        val victims = selectLowMemoryEvictionVictims(lruOrder, activeSlotId)
         victims.forEach { victimId ->
             val victimView = instances.remove(victimId)
             lruOrder.remove(victimId)
@@ -322,7 +233,7 @@ class WebViewPool(
             if (victimPreset != null) {
                 val victimDomains = SessionIsolationManager.domainsForPreset(victimPreset.homeUrl)
                 val owner = sessionIsolationManager.getProviderCookieOwner(victimDomains)
-                if (owner == null || owner == victimId) {
+                if (SessionIsolationManager.maySnapshotSlotCookies(victimId, owner)) {
                     sessionIsolationManager.snapshotSlotCookies(
                         tabId = victimId,
                         domains = victimDomains
@@ -342,14 +253,38 @@ class WebViewPool(
         lruOrder.addLast(tabId)
     }
 
+    private fun trimPoolToLimit() {
+        val cap = maxActiveWebViews.coerceAtLeast(1)
+        while (instances.size > cap) {
+            val victimId = lruOrder.firstOrNull { id ->
+                id != activeSlotId
+            } ?: break
+            val victimView = instances.remove(victimId)
+            lruOrder.remove(victimId)
+            val victimPreset = tabPresets[victimId]
+            val savedUrl = victimView?.url?.takeIf { it.isNotBlank() }
+                ?: tabLastKnownUrls[victimId]
+                ?: victimPreset?.homeUrl.orEmpty()
+            if (savedUrl.isNotBlank()) tabLastKnownUrls[victimId] = savedUrl
+            if (victimPreset != null) {
+                val victimDomains = SessionIsolationManager.domainsForPreset(victimPreset.homeUrl)
+                val owner = sessionIsolationManager.getProviderCookieOwner(victimDomains)
+                if (SessionIsolationManager.maySnapshotSlotCookies(victimId, owner)) {
+                    sessionIsolationManager.snapshotSlotCookies(victimId, victimDomains)
+                    CookieManager.getInstance().flush()
+                }
+            }
+            if (victimView != null) teardownWebView(victimId, victimView)
+            listener.onWebViewEvicted(victimId, savedUrl)
+        }
+    }
+
     private fun evictOldestIfNeeded(incomingTabId: String, protectedTabId: String?) {
         val cap = maxActiveWebViews.coerceAtLeast(1)
         while (instances.size >= cap) {
             val victimId = lruOrder.firstOrNull { id ->
-                id != incomingTabId && id != protectedTabId && !busySummarizingTabIds.contains(id)
-            } ?: lruOrder.firstOrNull { id ->
-                id != incomingTabId && !busySummarizingTabIds.contains(id)
-            } ?: lruOrder.firstOrNull { it != incomingTabId } ?: break
+                id != incomingTabId && id != protectedTabId
+            } ?: break
 
             val victimView = instances.remove(victimId)
             lruOrder.remove(victimId)
@@ -365,7 +300,7 @@ class WebViewPool(
             if (victimPreset != null) {
                 val victimDomains = SessionIsolationManager.domainsForPreset(victimPreset.homeUrl)
                 val owner = sessionIsolationManager.getProviderCookieOwner(victimDomains)
-                if (owner == null || owner == victimId) {
+                if (SessionIsolationManager.maySnapshotSlotCookies(victimId, owner)) {
                     sessionIsolationManager.snapshotSlotCookies(
                         tabId = victimId,
                         domains = victimDomains
@@ -385,7 +320,6 @@ class WebViewPool(
     private fun teardownWebView(tabId: String, webView: WebView) {
         destroyedTabIds.add(tabId)
         pausedTabIds.remove(tabId)
-        busySummarizingTabIds.remove(tabId)
         pendingWebStorageRestoreTabs.remove(tabId)
         webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
         webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
@@ -448,54 +382,6 @@ class WebViewPool(
         }
 
         sessionIsolationManager.switchActiveAccountSlotAsync(
-            previousTabId = prevId,
-            previousDomains = prevDomains,
-            targetTabId = targetTabId,
-            targetDomains = nextDomains
-        )
-        if (updateActiveSlot) {
-            activeSlotId = targetTabId
-        } else if (activeSlotId == null && protectedTabId != null) {
-            activeSlotId = protectedTabId
-        }
-    }
-
-    fun activateSlotIsolation(
-        targetTabId: String,
-        targetPreset: AiPreset,
-        updateActiveSlot: Boolean = true,
-        protectedTabId: String? = null
-    ) {
-        val prevId = activeSlotId ?: protectedTabId
-        val prevPreset = prevId?.let { tabPresets[it] }
-        val prevDomains = prevPreset?.let { SessionIsolationManager.domainsForPreset(it.homeUrl) }
-            ?: emptyList()
-        val nextDomains = SessionIsolationManager.domainsForPreset(targetPreset.homeUrl)
-        val prevProviderOwnerId = sessionIsolationManager.getProviderCookieOwner(nextDomains)
-        val swapPlan = SessionIsolationManager.computeCookieSwapPlan(
-            previousTabId = prevId,
-            previousDomains = prevDomains,
-            targetTabId = targetTabId,
-            targetDomains = nextDomains,
-            lastSlotIdForTargetProvider = prevProviderOwnerId
-        )
-
-        if (swapPlan.isSameProviderSwap) {
-            val storageSourceId = if (prevProviderOwnerId != null && instances[prevProviderOwnerId] != null) {
-                prevProviderOwnerId
-            } else {
-                prevId
-            }
-            val prevWv = storageSourceId?.let { instances[it] }
-            if (storageSourceId != null && prevWv != null) {
-                prevWv.evaluateJavascript(SessionIsolationManager.buildSnapshotWebStorageScript()) { raw ->
-                    saveSnapshotWebStoragePayload(storageSourceId, raw)
-                }
-            }
-            pendingWebStorageRestoreTabs.add(targetTabId)
-        }
-
-        sessionIsolationManager.switchActiveAccountSlot(
             previousTabId = prevId,
             previousDomains = prevDomains,
             targetTabId = targetTabId,
@@ -615,6 +501,20 @@ class WebViewPool(
 
     fun getAllInitialized(): List<Pair<String, WebView>> = instances.entries.map { it.key to it.value }
 
+    /**
+     * Register a @JavascriptInterface on the named tab's WebView.
+     * Must be called on the main thread; the bridge receives calls on a background thread.
+     */
+    @android.annotation.SuppressLint("JavascriptInterface")
+    fun addJavascriptInterface(tabId: String, obj: Any, name: String) {
+        instances[tabId]?.addJavascriptInterface(obj, name)
+    }
+
+    /** Remove a previously-registered @JavascriptInterface by name. */
+    fun removeJavascriptInterface(tabId: String, name: String) {
+        instances[tabId]?.removeJavascriptInterface(name)
+    }
+
     fun goBack(tabId: String) {
         instances[tabId]?.let { webView ->
             if (webView.canGoBack()) {
@@ -641,10 +541,10 @@ class WebViewPool(
         instances[tabId]?.stopLoading()
     }
 
-    fun loadHome(tabId: String, preset: AiPreset) {
+    suspend fun loadHome(tabId: String, preset: AiPreset) {
         val isDesktop = tabDesktopModes[tabId] ?: false
         tabLastKnownUrls[tabId] = preset.homeUrl
-        val wv = getOrCreate(tabId, preset, preset.homeUrl, isDesktop)
+        val wv = getOrCreateAsync(tabId, preset, preset.homeUrl, isDesktop)
         configureCookies(wv)
         wv.loadUrl(preset.homeUrl, DEFAULT_WEBVIEW_HEADERS)
     }
@@ -659,11 +559,10 @@ class WebViewPool(
     fun getBlockedTrackerHosts(tabId: String): Set<String> =
         blockedHostsByTab[tabId]?.toSet() ?: emptySet()
 
-    fun destroyTab(tabId: String) {
+    suspend fun destroyTab(tabId: String) {
         if (activeSlotId == tabId) {
             activeSlotId = null
         }
-        busySummarizingTabIds.remove(tabId)
         sessionIsolationManager.clearSlotJar(tabId)
         blockedHostsByTab.remove(tabId)
         tabPresets.remove(tabId)
@@ -702,20 +601,11 @@ class WebViewPool(
                     continuation.resumeWith(Result.success(null))
                     return@post
                 }
-                val isBusySummarizing = busySummarizingTabIds.contains(tabId)
-                if (isBusySummarizing || (tabId == activeSlotId && pausedTabIds.remove(tabId))) {
+                if (tabId == activeSlotId && pausedTabIds.remove(tabId)) {
                     pausedTabIds.remove(tabId)
                     runCatching {
                         webView.resumeTimers()
                         webView.onResume()
-                    }
-                    if (isBusySummarizing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        runCatching {
-                            webView.setRendererPriorityPolicy(
-                                WebView.RENDERER_PRIORITY_IMPORTANT,
-                                true
-                            )
-                        }
                     }
                 }
                 runCatching {
@@ -744,7 +634,7 @@ class WebViewPool(
         instances.forEach { (tabId, webView) ->
             webView.resumeTimers()
             applyDarkModeSettings(webView, darkModeEnabled)
-            if (activeId == null || shouldKeepWebViewActive(tabId, activeId, busySummarizingTabIds)) {
+            if (activeId == null || tabId == activeId) {
                 pausedTabIds.remove(tabId)
                 webView.onResume()
             } else {
@@ -758,21 +648,21 @@ class WebViewPool(
         activeSlotId?.let { slotId ->
             val domains = tabPresets[slotId]?.let { SessionIsolationManager.domainsForPreset(it.homeUrl) }
                 ?: emptyList()
-            if (domains.isNotEmpty()) {
+            val cookieOwner = sessionIsolationManager.getProviderCookieOwner(domains)
+            if (domains.isNotEmpty() &&
+                SessionIsolationManager.maySnapshotSlotCookies(slotId, cookieOwner)
+            ) {
                 sessionIsolationManager.snapshotSlotCookies(slotId, domains)
             }
         }
         runCatching { CookieManager.getInstance().flush() }
         instances.forEach { (tabId, webView) ->
-            if (!busySummarizingTabIds.contains(tabId)) {
-                pausedTabIds.add(tabId)
-                pauseWebViewWithMedia(webView)
-            }
+            pausedTabIds.add(tabId)
+            pauseWebViewWithMedia(webView)
         }
     }
 
     fun destroyAll() {
-        busySummarizingTabIds.clear()
         onHostPause()
         activePopups.toList().forEach { popup ->
             closedPopups.add(popup)
@@ -840,10 +730,12 @@ class WebViewPool(
         val rawUa = WebSettings.getDefaultUserAgent(context)
         val resolvedUa = UserAgentSanitizer.resolveUserAgent(rawUa, isDesktopMode)
 
+        // Hardware acceleration for smooth scrolling and GPU compositing.
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        webView.isVerticalScrollBarEnabled = true
+        webView.isVerticalScrollBarEnabled = false   // cleaner fullscreen look
         webView.isHorizontalScrollBarEnabled = false
         webView.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        // Enable nested scrolling so the Compose NestedScrollConnection receives WebView flings.
         webView.isNestedScrollingEnabled = true
 
         @Suppress("DEPRECATION")
@@ -853,17 +745,23 @@ class WebViewPool(
             databaseEnabled = true
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
+            // Zoom: allow pinch-to-zoom but hide the on-screen zoom controls.
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
+            // Viewport: load in overview mode so the page fits width on first load,
+            // then allow the user to zoom in. useWideViewPort ensures the meta-viewport
+            // tag is honoured so AI chat UIs render at their intended mobile layout.
             loadWithOverviewMode = true
             useWideViewPort = true
+            // Security: disable file access; allow content URIs for file uploads only.
             allowFileAccess = false
             allowContentAccess = true
             allowFileAccessFromFileURLs = false
             allowUniversalAccessFromFileURLs = false
             saveFormData = false
             setGeolocationEnabled(false)
+            // Smooth rendering: pre-raster off-screen tiles on API 23+ for fluid scrolling.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 offscreenPreRaster = true
             }
@@ -873,6 +771,8 @@ class WebViewPool(
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
+            // Modern mobile Chrome user-agent (120-series) so AI sites serve their
+            // optimised mobile builds instead of fallback / desktop markup.
             userAgentString = resolvedUa
         }
         applyDarkModeSettings(webView, darkModeEnabled)
@@ -1199,7 +1099,7 @@ class WebViewPool(
                 }
                 val presetDomains = SessionIsolationManager.domainsForPreset(preset.homeUrl)
                 val currentProviderOwner = sessionIsolationManager.getProviderCookieOwner(presetDomains)
-                if (currentProviderOwner == null || currentProviderOwner == tabId) {
+                if (SessionIsolationManager.maySnapshotSlotCookies(tabId, currentProviderOwner)) {
                     applyPendingWebStorageRestore(tabId, wv, resolvedUrl)
                     sessionIsolationManager.snapshotSlotCookies(
                         tabId = tabId,
@@ -1210,7 +1110,7 @@ class WebViewPool(
                         wv.evaluateJavascript(SessionIsolationManager.buildSnapshotWebStorageScript()) { raw ->
                             if (!destroyedTabIds.contains(tabId)) {
                                 val liveOwner = sessionIsolationManager.getProviderCookieOwner(presetDomains)
-                                if (liveOwner == null || liveOwner == tabId) {
+                                if (SessionIsolationManager.maySnapshotSlotCookies(tabId, liveOwner)) {
                                     saveSnapshotWebStoragePayload(tabId, raw)
                                 }
                             }
@@ -1238,9 +1138,6 @@ class WebViewPool(
                 wv.evaluateJavascript(observerScript, null)
                 wv.evaluateJavascript(KEYBOARD_FOCUS_SCROLL_SCRIPT, null)
                 wv.evaluateJavascript(buildDraftGuardianScript(tabId), null)
-                if (busySummarizingTabIds.contains(tabId)) {
-                    syncTabVisibilityAndLifecycle(activeSlotId ?: tabId)
-                }
             }
         }
 
@@ -1285,7 +1182,7 @@ class WebViewPool(
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                return listener.onShowFileChooser(filePathCallback, fileChooserParams)
+                return listener.onShowFileChooser(tabId, filePathCallback, fileChooserParams)
             }
 
             override fun onCreateWindow(
@@ -1388,7 +1285,7 @@ class WebViewPool(
                 wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 val presetDomains = SessionIsolationManager.domainsForPreset(preset.homeUrl)
                 val currentProviderOwner = sessionIsolationManager.getProviderCookieOwner(presetDomains)
-                if (currentProviderOwner == null || currentProviderOwner == tabId) {
+                if (SessionIsolationManager.maySnapshotSlotCookies(tabId, currentProviderOwner)) {
                     sessionIsolationManager.snapshotSlotCookies(
                         tabId = tabId,
                         domains = presetDomains
@@ -1937,18 +1834,9 @@ class WebViewPool(
             })();
         """.trimIndent()
 
-        fun shouldKeepWebViewActive(
-            tabId: String,
-            activeTabId: String?,
-            busySummarizingTabIds: Set<String>
-        ): Boolean = tabId == activeTabId || busySummarizingTabIds.contains(tabId)
-
         fun selectLowMemoryEvictionVictims(
             lruOrder: Collection<String>,
-            activeSlotId: String?,
-            busySummarizingTabIds: Set<String>
-        ): List<String> = lruOrder.filter { id ->
-            id != activeSlotId && !busySummarizingTabIds.contains(id)
-        }
+            activeSlotId: String?
+        ): List<String> = lruOrder.filter { id -> id != activeSlotId }
     }
 }

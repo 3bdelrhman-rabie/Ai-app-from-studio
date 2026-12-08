@@ -13,7 +13,10 @@ data class ChatTranscriptEntity(
     val pageTitle: String,
     val messageCount: Int,
     val codeBlockCount: Int,
-    val markdownContent: String,
+    /** Absolute path to the full transcript file on disk (filesDir/transcripts/). */
+    val transcriptFilePath: String,
+    /** First ~500 chars of the transcript for preview; never exceeds 500 chars. */
+    val previewText: String,
     val rawTranscriptPath: String,
     val handoffBriefPath: String?,
     val handoffBriefContent: String?,
