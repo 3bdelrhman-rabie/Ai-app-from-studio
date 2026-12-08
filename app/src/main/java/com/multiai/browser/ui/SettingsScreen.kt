@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
 package com.multiai.browser.ui
 
 import androidx.activity.compose.BackHandler
@@ -58,7 +60,6 @@ import com.multiai.browser.data.settings.ApiProfile
 import com.multiai.browser.scraper.ConnectionTestResult
 import com.multiai.browser.scraper.SupportedModelsResult
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     currentSettings: CompressionSettings,
@@ -124,7 +125,20 @@ fun SettingsScreen(
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
-                title = { Text("Compression Settings") },
+                title = {
+                    Column {
+                        Text(
+                            text = "Settings",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Compression · WebView · Scraper",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(
@@ -152,14 +166,14 @@ fun SettingsScreen(
             )
 
             Surface(
-                shape = MaterialTheme.shapes.medium,
-                tonalElevation = 1.dp,
+                shape = MaterialTheme.shapes.large,
+                tonalElevation = 2.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -186,14 +200,14 @@ fun SettingsScreen(
             }
 
             Surface(
-                shape = MaterialTheme.shapes.medium,
-                tonalElevation = 1.dp,
+                shape = MaterialTheme.shapes.large,
+                tonalElevation = 2.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -268,8 +282,8 @@ fun SettingsScreen(
 
             apiProfiles.forEachIndexed { index, profile ->
                 Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    tonalElevation = 1.dp,
+                    shape = MaterialTheme.shapes.large,
+                    tonalElevation = 2.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(

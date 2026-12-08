@@ -2,19 +2,25 @@
 
 package com.multiai.browser.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -79,6 +85,13 @@ import com.multiai.browser.model.TopicWorkspaceUiState
 import com.multiai.browser.model.formatCooldownRemaining
 import java.net.URI
 
+/**
+ * Compact single-row header bar (≈44 dp) that consolidates address info, nav actions, and
+ * the overflow menu. Replaces the old stacked BrowserTopAddressBar + TopicSwitcherBar layout
+ * so the WebView gets maximum vertical space.
+ *
+ * The topic/context chip row is embedded inline and scrolls horizontally to avoid a second bar.
+ */
 @Composable
 fun BrowserTopAddressBar(
     activeTab: TabUiState,
@@ -104,38 +117,48 @@ fun BrowserTopAddressBar(
     modifier: Modifier = Modifier
 ) {
     var isOverflowMenuExpanded by remember { mutableStateOf(false) }
+
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp
     ) {
         Column(modifier = Modifier.statusBarsPadding()) {
+            // ── Compact single-row header (44 dp) ──────────────────────────────
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
-                    .padding(horizontal = 4.dp),
+                    .height(44.dp)
+                    .padding(horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Back
                 IconButton(
                     onClick = onBack,
-                    enabled = activeTab.canGoBack
+                    enabled = activeTab.canGoBack,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back"
+                        contentDescription = "Back",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
+                // Forward
                 IconButton(
                     onClick = onForward,
-                    enabled = activeTab.canGoForward
+                    enabled = activeTab.canGoForward,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = "Forward"
+                        contentDescription = "Forward",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
+                // Address pill — label + host
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -145,24 +168,25 @@ fun BrowserTopAddressBar(
                     Icon(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = "HTTPS",
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(12.dp),
                         tint = MaterialTheme.colorScheme.primary
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (activeTab.nextHopNumber > 1) {
-                                "${activeTab.customLabel} · Hop #${activeTab.nextHopNumber}"
+                                "${activeTab.customLabel} · H${activeTab.nextHopNumber}"
                             } else {
                                 activeTab.customLabel
                             },
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "${extractHost(activeTab.currentUrl)} · ${if (activeTab.isDesktopMode) "Desktop" else "Mobile"}",
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -170,69 +194,73 @@ fun BrowserTopAddressBar(
                     }
                 }
 
-                IconButton(onClick = onToggleDesktopMode) {
+                // Desktop/mobile toggle
+                IconButton(
+                    onClick = onToggleDesktopMode,
+                    modifier = Modifier.size(40.dp)
+                ) {
                     Icon(
-                        imageVector = if (activeTab.isDesktopMode) {
-                            Icons.Rounded.DesktopWindows
-                        } else {
-                            Icons.Rounded.Smartphone
-                        },
-                        contentDescription = if (activeTab.isDesktopMode) {
-                            "Switch to Mobile User-Agent"
-                        } else {
-                            "Switch to Desktop User-Agent"
-                        },
-                        tint = if (activeTab.isDesktopMode) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
+                        imageVector = if (activeTab.isDesktopMode) Icons.Rounded.DesktopWindows
+                        else Icons.Rounded.Smartphone,
+                        contentDescription = if (activeTab.isDesktopMode) "Switch to Mobile" else "Switch to Desktop",
+                        modifier = Modifier.size(20.dp),
+                        tint = if (activeTab.isDesktopMode) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface
                     )
                 }
 
-                IconButton(onClick = onReloadOrStop) {
+                // Reload / Stop
+                IconButton(
+                    onClick = onReloadOrStop,
+                    modifier = Modifier.size(40.dp)
+                ) {
                     Icon(
                         imageVector = if (activeTab.isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
-                        contentDescription = if (activeTab.isLoading) "Stop loading" else "Reload"
+                        contentDescription = if (activeTab.isLoading) "Stop" else "Reload",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
-                IconButton(onClick = onResetHome) {
+                // Home
+                IconButton(
+                    onClick = onResetHome,
+                    modifier = Modifier.size(40.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Home,
-                        contentDescription = "Reset tab to preset home"
+                        contentDescription = "Home",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
-                IconButton(onClick = onToggleLayoutMode) {
-                    Icon(
-                        imageVector = Icons.Rounded.SwapVert,
-                        contentDescription = if (layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
-                            "Switch to top tab bar"
-                        } else {
-                            "Switch to bottom navigation bar"
-                        }
-                    )
-                }
-
-                IconButton(onClick = onOpenSettings) {
+                // Settings
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.size(40.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Settings,
-                        contentDescription = "Compression settings"
+                        contentDescription = "Settings",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
+                // Overflow menu
                 Box {
-                    IconButton(onClick = { isOverflowMenuExpanded = true }) {
+                    IconButton(
+                        onClick = { isOverflowMenuExpanded = true },
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         if (isBusy) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,
-                                contentDescription = "More chat actions"
+                                contentDescription = "More actions",
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -242,12 +270,25 @@ fun BrowserTopAddressBar(
                         onDismissRequest = { isOverflowMenuExpanded = false }
                     ) {
                         DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(Icons.Rounded.SwapVert, contentDescription = null)
+                            },
+                            text = {
+                                Text(
+                                    if (layoutMode == NavigationLayoutMode.BOTTOM_BAR) "Switch to Top Tab Bar"
+                                    else "Switch to Bottom Nav Bar"
+                                )
+                            },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onToggleLayoutMode()
+                            }
+                        )
+                        HorizontalDivider(thickness = 0.5.dp)
+                        DropdownMenuItem(
                             enabled = !isBusy,
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.SwapHoriz,
-                                    contentDescription = null
-                                )
+                                Icon(Icons.Rounded.SwapHoriz, contentDescription = null)
                             },
                             text = { Text("Extract & Transfer to Another AI") },
                             onClick = {
@@ -258,10 +299,7 @@ fun BrowserTopAddressBar(
                         DropdownMenuItem(
                             enabled = !isBusy,
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Summarize,
-                                    contentDescription = null
-                                )
+                                Icon(Icons.Rounded.Summarize, contentDescription = null)
                             },
                             text = { Text("Quick Summary (Current Chat)") },
                             onClick = {
@@ -271,10 +309,7 @@ fun BrowserTopAddressBar(
                         )
                         DropdownMenuItem(
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.History,
-                                    contentDescription = null
-                                )
+                                Icon(Icons.Rounded.History, contentDescription = null)
                             },
                             text = { Text("Saved Briefs & History") },
                             onClick = {
@@ -285,10 +320,7 @@ fun BrowserTopAddressBar(
                         DropdownMenuItem(
                             enabled = !isBusy,
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Description,
-                                    contentDescription = null
-                                )
+                                Icon(Icons.Rounded.Description, contentDescription = null)
                             },
                             text = { Text("Download Chat as Markdown (.md)") },
                             onClick = {
@@ -298,10 +330,7 @@ fun BrowserTopAddressBar(
                         )
                         DropdownMenuItem(
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = null
-                                )
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null)
                             },
                             text = { Text("Copy Chat URL") },
                             onClick = {
@@ -311,10 +340,7 @@ fun BrowserTopAddressBar(
                         )
                         DropdownMenuItem(
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.OpenInBrowser,
-                                    contentDescription = null
-                                )
+                                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null)
                             },
                             text = { Text("Open in External Browser") },
                             onClick = {
@@ -325,22 +351,17 @@ fun BrowserTopAddressBar(
                         DropdownMenuItem(
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Rounded.Schedule,
+                                    Icons.Rounded.Schedule,
                                     contentDescription = null,
-                                    tint = if (activeTabCooldownLabel != null) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
+                                    tint = if (activeTabCooldownLabel != null) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             },
                             text = {
                                 Text(
-                                    if (activeTabCooldownLabel != null) {
+                                    if (activeTabCooldownLabel != null)
                                         "Mark Account Cooldown (5h) · Active ($activeTabCooldownLabel)"
-                                    } else {
-                                        "Mark Account Cooldown (5h)"
-                                    }
+                                    else "Mark Account Cooldown (5h)"
                                 )
                             },
                             onClick = {
@@ -351,10 +372,10 @@ fun BrowserTopAddressBar(
                         if (canCloseActiveSlot) {
                             HorizontalDivider(thickness = 0.5.dp)
                             DropdownMenuItem(
-                                enabled = !isBusy && !activeTab.isBusySummarizing,
+                                enabled = !isBusy,
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Rounded.Close,
+                                        Icons.Rounded.Close,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.error
                                     )
@@ -370,6 +391,7 @@ fun BrowserTopAddressBar(
                 }
             }
 
+            // ── Loading progress (2 dp hairline or divider) ──────────────────
             if (activeTab.isLoading && activeTab.progress in 1..99) {
                 LinearProgressIndicator(
                     progress = { activeTab.progress / 100f },
@@ -384,6 +406,11 @@ fun BrowserTopAddressBar(
     }
 }
 
+/**
+ * Compact topic/context switcher row. Renders as a horizontally-scrolling chip row beneath the
+ * address bar. Kept as a separate composable so BrowserScreen can place it inside the topBar
+ * Column and it stays visually attached to the header.
+ */
 @Composable
 fun TopicSwitcherBar(
     topics: List<TopicWorkspaceUiState>,
@@ -407,9 +434,9 @@ fun TopicSwitcherBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 topics.forEach { topic ->
                     val selected = topic.topicId == activeTopicId
@@ -418,13 +445,11 @@ fun TopicSwitcherBar(
                         onClick = { onSelectTopic(topic.topicId) },
                         label = {
                             Text(
-                                text = if (topic.hopCount > 1) {
-                                    "${topic.title} · H${topic.hopCount}"
-                                } else {
-                                    topic.title
-                                },
+                                text = if (topic.hopCount > 1) "${topic.title} · H${topic.hopCount}"
+                                else topic.title,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall
                             )
                         }
                     )
@@ -437,10 +462,10 @@ fun TopicSwitcherBar(
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(2.dp))
-                    Text("New Topic", maxLines = 1)
+                    Text("New Topic", maxLines = 1, style = MaterialTheme.typography.labelSmall)
                 }
 
                 TextButton(
@@ -449,20 +474,14 @@ fun TopicSwitcherBar(
                     Icon(
                         imageVector = Icons.Rounded.Schedule,
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = if (activeTabCooldownLabel != null) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                        modifier = Modifier.size(13.dp),
+                        tint = if (activeTabCooldownLabel != null) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(modifier = Modifier.width(3.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
                     Text(
-                        text = if (activeTabCooldownLabel != null) {
-                            "Cooldown $activeTabCooldownLabel (Clear)"
-                        } else {
-                            "Mark Cooldown (5h)"
-                        },
+                        text = if (activeTabCooldownLabel != null) "Cooldown $activeTabCooldownLabel (Clear)"
+                        else "Mark Cooldown (5h)",
                         maxLines = 1,
                         style = MaterialTheme.typography.labelSmall
                     )
@@ -473,11 +492,8 @@ fun TopicSwitcherBar(
                 val liveLabel = "${liveContextCharCount / 1000}k / ${safeThreshold / 1000}k"
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = if (isAmberWarning) {
-                        androidx.compose.ui.graphics.Color(0xFFFEF3C7)
-                    } else {
-                        androidx.compose.ui.graphics.Color(0xFFDCFCE7)
-                    }
+                    color = if (isAmberWarning) androidx.compose.ui.graphics.Color(0xFFFEF3C7)
+                    else androidx.compose.ui.graphics.Color(0xFFDCFCE7)
                 ) {
                     Text(
                         text = liveLabel,
@@ -485,13 +501,10 @@ fun TopicSwitcherBar(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = if (isAmberWarning) {
-                            androidx.compose.ui.graphics.Color(0xFF92400E)
-                        } else {
-                            androidx.compose.ui.graphics.Color(0xFF166534)
-                        },
+                        color = if (isAmberWarning) androidx.compose.ui.graphics.Color(0xFF92400E)
+                        else androidx.compose.ui.graphics.Color(0xFF166534),
                         maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                 }
 
@@ -499,7 +512,7 @@ fun TopicSwitcherBar(
                     text = "RAM $activePoolSize/2",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp)
+                    modifier = Modifier.padding(horizontal = 2.dp)
                 )
             }
             HorizontalDivider(thickness = 0.5.dp)
@@ -593,6 +606,14 @@ fun TopAiTabSwitcher(
     }
 }
 
+/**
+ * Bottom navigation bar that auto-hides when [visible] is false (e.g. while the user is
+ * scrolling down inside the WebView). The bar uses [AnimatedVisibility] with slide so the
+ * WebView expands to fill the reclaimed space rather than leaving a blank gap.
+ *
+ * The [windowInsetsPadding] with [WindowInsets.navigationBars] ensures the bar correctly
+ * accounts for the system gesture bar when edge-to-edge is active.
+ */
 @Composable
 fun BottomAiNavigationBar(
     tabs: List<TabUiState>,
@@ -600,53 +621,67 @@ fun BottomAiNavigationBar(
     nowEpochMs: Long,
     onSelectTab: (String) -> Unit,
     onAddAccountTab: () -> Unit,
+    visible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    NavigationBar(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
+    AnimatedVisibility(
+        visible = visible,
+        enter = expandVertically(expandFrom = androidx.compose.ui.Alignment.Bottom),
+        exit = shrinkVertically(shrinkTowards = androidx.compose.ui.Alignment.Bottom)
+    ) {
+        NavigationBar(
+            modifier = modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                .windowInsetsPadding(WindowInsets.navigationBars),
+            tonalElevation = 3.dp
         ) {
-            tabs.forEach { tab ->
-                val selected = tab.tabId == activeTabId
-                val cooldown = formatCooldownRemaining(tab.cooldownUntilEpochMs, nowEpochMs)
-                NavigationBarItem(
-                    selected = selected,
-                    onClick = { onSelectTab(tab.tabId) },
-                    modifier = Modifier.widthIn(min = 76.dp, max = 116.dp),
-                    icon = {
-                        Icon(
-                            imageVector = presetIcon(tab.preset),
-                            contentDescription = tab.customLabel
-                        )
-                    },
-                    label = {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = tab.customLabel,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (cooldown != null) {
-                                CooldownMicroBadge(cooldown)
-                            }
-                        }
-                    },
-                    alwaysShowLabel = true
-                )
-            }
-            FilledTonalIconButton(
-                onClick = onAddAccountTab,
-                modifier = Modifier.padding(horizontal = 6.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "+ Add Account Tab"
-                )
+                tabs.forEach { tab ->
+                    val selected = tab.tabId == activeTabId
+                    val cooldown = formatCooldownRemaining(tab.cooldownUntilEpochMs, nowEpochMs)
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = { onSelectTab(tab.tabId) },
+                        modifier = Modifier.widthIn(min = 72.dp, max = 112.dp),
+                        icon = {
+                            Icon(
+                                imageVector = presetIcon(tab.preset),
+                                contentDescription = tab.customLabel,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        },
+                        label = {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = tab.customLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                if (cooldown != null) {
+                                    CooldownMicroBadge(cooldown)
+                                }
+                            }
+                        },
+                        alwaysShowLabel = true
+                    )
+                }
+                FilledTonalIconButton(
+                    onClick = onAddAccountTab,
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "+ Add Account Tab"
+                    )
+                }
             }
         }
     }
