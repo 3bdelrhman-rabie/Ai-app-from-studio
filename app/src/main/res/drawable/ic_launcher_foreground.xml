@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    
+    <!-- Adaptive icon safe zone: 36dp margins on 108dp canvas = 36-72 range for 36dp artwork -->
+    <!-- Using center 66dp for safe visibility across all device shapes -->
+    
+    <group
+        android:translateX="54"
+        android:translateY="54">
+        
+        <!-- Multi-tab browser frame (3 stacked rectangles suggesting tabs) -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-14,-18 L14,-18 L14,-16 L-14,-16 Z"
+            android:fillAlpha="0.4"/>
+        
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-12,-16 L12,-16 L12,-14 L-12,-14 Z"
+            android:fillAlpha="0.6"/>
+        
+        <!-- Main browser window with rounded corners -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-16,-14 Q-18,-14 -18,-12 L-18,16 Q-18,18 -16,18 L16,18 Q18,18 18,16 L18,-12 Q18,-14 16,-14 Z"/>
+        
+        <!-- AI Neural spark - central star with 8 rays -->
+        <group
+            android:translateY="2">
+            
+            <!-- Center node -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M0,0 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0"/>
+            
+            <!-- 8 directional rays with gradient effect using opacity -->
+            <!-- Top ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M-0.8,-3 L0,-10 L0.8,-3 Z"
+                android:fillAlpha="0.9"/>
+            
+            <!-- Top-right ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M2.1,-2.1 L7.1,-7.1 L2.8,-0.7 Z"
+                android:fillAlpha="0.85"/>
+            
+            <!-- Right ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M3,-0.8 L10,0 L3,0.8 Z"
+                android:fillAlpha="0.9"/>
+            
+            <!-- Bottom-right ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M2.1,2.1 L7.1,7.1 L2.8,0.7 Z"
+                android:fillAlpha="0.85"/>
+            
+            <!-- Bottom ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M-0.8,3 L0,10 L0.8,3 Z"
+                android:fillAlpha="0.9"/>
+            
+            <!-- Bottom-left ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M-2.1,2.1 L-7.1,7.1 L-2.8,0.7 Z"
+                android:fillAlpha="0.85"/>
+            
+            <!-- Left ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M-3,-0.8 L-10,0 L-3,0.8 Z"
+                android:fillAlpha="0.9"/>
+            
+            <!-- Top-left ray -->
+            <path
+                android:fillColor="#00E5FF"
+                android:pathData="M-2.1,-2.1 L-7.1,-7.1 L-2.8,-0.7 Z"
+                android:fillAlpha="0.85"/>
+            
+            <!-- Connecting nodes at 4 cardinal directions -->
+            <path
+                android:fillColor="#7C4DFF"
+                android:pathData="M0,-8 m-1.5,0 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0"/>
+            <path
+                android:fillColor="#7C4DFF"
+                android:pathData="M8,0 m-1.5,0 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0"/>
+            <path
+                android:fillColor="#7C4DFF"
+                android:pathData="M0,8 m-1.5,0 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0"/>
+            <path
+                android:fillColor="#7C4DFF"
+                android:pathData="M-8,0 m-1.5,0 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0"/>
+        </group>
+        
+        <!-- Address bar detail inside browser frame -->
+        <path
+            android:fillColor="#E0E0E0"
+            android:pathData="M-13,-10 L13,-10 L13,-8 L-13,-8 Z"
+            android:fillAlpha="0.3"/>
+    </group>
+</vector>

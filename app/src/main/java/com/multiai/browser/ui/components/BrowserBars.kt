@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -98,13 +99,14 @@ fun BrowserTopAddressBar(
     layoutMode: NavigationLayoutMode,
     isBusy: Boolean = false,
     activeTabCooldownLabel: String? = null,
+    isSettingsOpen: Boolean = false,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
     onResetHome: () -> Unit,
     onToggleDesktopMode: () -> Unit,
     onToggleLayoutMode: () -> Unit,
-    onOpenSettings: () -> Unit,
+    onToggleSettings: () -> Unit,
     onExtractAndTransfer: () -> Unit = {},
     onQuickSummary: () -> Unit = {},
     onOpenSavedBriefs: () -> Unit = {},
@@ -235,13 +237,14 @@ fun BrowserTopAddressBar(
 
                 // Settings
                 IconButton(
-                    onClick = onOpenSettings,
+                    onClick = onToggleSettings,
                     modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Settings,
                         contentDescription = "Settings",
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(20.dp),
+                        tint = if (isSettingsOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                     )
                 }
 
@@ -693,6 +696,7 @@ private fun presetIcon(preset: AiPreset): ImageVector {
         AiPreset.CLAUDE -> Icons.Rounded.Psychology
         AiPreset.GEMINI -> Icons.Rounded.AutoAwesome
         AiPreset.DEEPSEEK -> Icons.Rounded.Search
+        AiPreset.DUCKAI -> Icons.Rounded.Whatshot
     }
 }
 

@@ -178,13 +178,14 @@ fun BrowserScreen(
                         layoutMode = uiState.layoutMode,
                         isBusy = isBusy,
                         activeTabCooldownLabel = activeCooldownLabel,
+                        isSettingsOpen = uiState.isSettingsOpen,
                         onBack = viewModel::goBackInActiveTab,
                         onForward = viewModel::goForwardInActiveTab,
                         onReloadOrStop = viewModel::reloadOrStopActiveTab,
                         onResetHome = viewModel::resetActiveTabToPresetHome,
                         onToggleDesktopMode = viewModel::toggleDesktopModeActiveTab,
                         onToggleLayoutMode = viewModel::toggleNavigationLayout,
-                        onOpenSettings = viewModel::openSettings,
+                        onToggleSettings = viewModel::toggleSettings,
                         onExtractAndTransfer = viewModel::extractAndTransferActiveTab,
                         onQuickSummary = viewModel::summarizeChatOnlyActiveTab,
                         onDownloadMarkdown = viewModel::downloadActiveTabAsMarkdown,
@@ -232,7 +233,7 @@ fun BrowserScreen(
             }
         },
         bottomBar = {
-            if (!isImeVisible && uiState.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
+            if (!uiState.isSettingsOpen && !isImeVisible && uiState.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
                 BottomAiNavigationBar(
                     tabs = orderedTabs,
                     activeTabId = uiState.activeTabId,

@@ -599,6 +599,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(isSettingsOpen = false) }
     }
 
+    fun toggleSettings() {
+        _uiState.update { it.copy(isSettingsOpen = !it.isSettingsOpen) }
+    }
+
     fun saveCompressionSettings(updated: CompressionSettings) {
         settingsRepository.saveSettings(updated)
         val enabledCount = updated.apiProfiles.count { it.enabled }

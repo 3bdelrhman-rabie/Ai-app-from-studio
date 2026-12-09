@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 7,
   "profiles": [
     {
       "providerId": "chatgpt",
@@ -195,6 +195,47 @@
           "[data-role='quota-banner']",
           ".ds-toast",
           ".ds-rate-limit-banner"
+        ],
+        "cooldownMs": 30000,
+        "debounceMs": 450,
+        "longChatThresholdChars": 25000
+      }
+    },
+    {
+      "providerId": "duckai",
+      "displayName": "Duck.ai",
+      "hostPatterns": ["duck.ai"],
+      "messageTurnSelector": "[data-message], article, .message-container",
+      "userMessageSelector": "[data-message='user'], .user-message",
+      "assistantMessageSelector": "[data-message='assistant'], .assistant-message",
+      "codeBlockSelector": "pre code, pre",
+      "stripSelectors": [
+        "button",
+        "[aria-hidden='true']",
+        ".code-actions",
+        ".message-actions",
+        "footer",
+        "[role='contentinfo']"
+      ],
+      "inputSelectors": [
+        "textarea[placeholder]",
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']",
+        "textarea"
+      ],
+      "fileInputSelector": "input[type='file']",
+      "quotaTriggers": {
+        "textPatterns": [
+          "You've reached your limit",
+          "Message cap reached",
+          "Too many requests",
+          "quota exceeded",
+          "limit reached"
+        ],
+        "bannerSelectors": [
+          "[role='alert']",
+          "[data-role='quota-banner']",
+          ".rate-limit-banner"
         ],
         "cooldownMs": 30000,
         "debounceMs": 450,
