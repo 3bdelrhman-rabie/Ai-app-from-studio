@@ -452,9 +452,6 @@ object HandoffInjector {
                     break;
                   }
                 }
-                if (!chosen && inputs.length > 0 && !inputs[0].disabled) {
-                  chosen = inputs[0];
-                }
                 if (chosen) {
                   chosen.click();
                   return JSON.stringify({ clicked: true, via: 'input' });

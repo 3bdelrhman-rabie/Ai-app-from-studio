@@ -2169,6 +2169,7 @@ object TranscriptExtractor {
                   maxIterations: 200,
                   consecutiveStableCycles: 0,
                   topStableCycles: 0,
+                  topSettleStartedAt: null,
                   historyBoundaryReached: false,
                   virtualizedSweepComplete: false,
                   completionReason: 'hydrating',
@@ -2227,7 +2228,6 @@ object TranscriptExtractor {
                   }
                   var sweepSteps = 0;
                   var sweepStartedAt = Date.now();
-                  position.set(0);
                   function stepDown() {
                     captureVisibleVirtualizedTurns();
                     var elapsed = Date.now() - state.startedAt;
@@ -2305,16 +2305,31 @@ object TranscriptExtractor {
                     if (grew) {
                       state.consecutiveStableCycles = 0;
                       state.topStableCycles = 0;
+                      state.topSettleStartedAt = null;
                       state.prevTurnCount = curTurnCount;
                       state.prevScrollHeight = curHeight;
+                      var adaptiveBudgetExtendThreshold = Math.max(state.maxIterations * 0.75, 150);
+                      if (state.iteration >= adaptiveBudgetExtendThreshold && state.maxIterations < 400) {
+                        state.maxIterations = Math.min(400, state.maxIterations + 50);
+                      }
                     } else {
                       state.consecutiveStableCycles += 1;
                     }
                     var atHistoryTop = position.get() <= 2;
                     if (atHistoryTop && !spinnerActive && !recentMutation && !grew) {
+                      if (state.topSettleStartedAt === null) {
+                        state.topSettleStartedAt = Date.now();
+                      }
+                      var settledAtTopFor = Date.now() - state.topSettleStartedAt;
+                      if (settledAtTopFor >= 2500) {
+                        state.historyBoundaryReached = true;
+                        sweepDownVirtualized();
+                        return;
+                      }
                       state.topStableCycles += 1;
                     } else {
                       state.topStableCycles = 0;
+                      state.topSettleStartedAt = null;
                     }
                     var explicitStart = atHistoryTop && !spinnerActive && !recentMutation && hasExplicitHistoryStartMarker();
                     if (explicitStart || state.topStableCycles >= 8) {
@@ -2464,7 +2479,7 @@ object TranscriptExtractor {
                     return true;
                   }
                   if (normalized.length <= 120 && (
-                    /^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|assistant|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(normalized) ||
+                    /^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|duck\.ai said|duck said|assistant|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(normalized) ||
                     /^thought\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)\.?$/i.test(normalized) ||
                     /^found\s+\d+\s+web\s+pages?\.?$/i.test(normalized)
                   )) {
@@ -2855,7 +2870,7 @@ object TranscriptExtractor {
                       }
                       var headingBody = textBuffer.join('')
                         .replace(/[ \r\n\t]+/g, ' ')
-                        .replace(/^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said)\s*:?\s*/i, '')
+                        .replace(/^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|duck\.ai said|duck said)\s*:?\s*/i, '')
                         .trim();
                       textBuffer = hSaved;
                       if (!headingBody || isBoilerplateString(headingBody)) {
@@ -3042,7 +3057,7 @@ object TranscriptExtractor {
                   )) {
                     if (!hasExplicitRole || raw.length <= 200) return true;
                   }
-                  if (!hasExplicitRole && raw.length <= 120 && /^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(raw)) {
+                  if (!hasExplicitRole && raw.length <= 120 && /^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|duck\.ai said|duck said|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(raw)) {
                     return true;
                   }
                   return false;
@@ -3366,7 +3381,8 @@ object TranscriptExtractor {
         fallbackTitle: String,
         timestampMs: Long = System.currentTimeMillis(),
         overrideTranscriptFilePath: String? = null,
-        overridePreviewText: String? = null
+        overridePreviewText: String? = null,
+        reachedHistoryBoundary: Boolean = true
     ): ExtractedTranscript {
         val unwrappedJson = unwrapJsString(rawEvalResult)
         val root = if (unwrappedJson.isNotBlank()) JSONObject(unwrappedJson) else JSONObject()
@@ -3376,7 +3392,7 @@ object TranscriptExtractor {
         val extractionTier = root.optString("extractionTier", "dom_hydrated").ifBlank { "dom_hydrated" }
 
         val messagesJson = root.optJSONArray("messages") ?: JSONArray()
-        var codeBlockCount = 0
+        var codeBlockCount = root.optInt("codeBlockCount", 0)
         val messages = buildList {
             for (i in 0 until messagesJson.length()) {
                 val msgObj = messagesJson.optJSONObject(i) ?: continue
@@ -3405,7 +3421,8 @@ object TranscriptExtractor {
             sourceUrl = sourceUrl,
             pageTitle = pageTitle,
             messages = messages,
-            timestampMs = timestampMs
+            timestampMs = timestampMs,
+            reachedHistoryBoundary = reachedHistoryBoundary
         )
 
         return ExtractedTranscript(
@@ -3428,7 +3445,8 @@ object TranscriptExtractor {
         sourceUrl: String,
         pageTitle: String,
         messages: List<ExtractedMessage>,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        reachedHistoryBoundary: Boolean = true
     ): String {
         val formattedTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME
             .withZone(ZoneId.systemDefault())
@@ -3437,6 +3455,10 @@ object TranscriptExtractor {
         return buildString {
             appendLine("# $pageTitle")
             appendLine()
+            if (!reachedHistoryBoundary) {
+                appendLine("> **Note:** Reached maximum scroll hydration safety limit; oldest turns may be omitted from this export.")
+                appendLine()
+            }
             appendLine("- **Provider**: $providerLabel")
             appendLine("- **Source URL**: $sourceUrl")
             appendLine("- **Extracted**: $formattedTime")
@@ -3608,7 +3630,8 @@ class ChunkedTranscriptBridge {
         @Volatile var totalChunks: Int = -1,
         @Volatile var receivedChunks: Int = 0,
         @Volatile var error: String? = null,
-        @Volatile var previewText: String = ""
+        @Volatile var previewText: String = "",
+        @Volatile var bytesWritten: Long = 0
     )
 
     private val sessions = java.util.concurrent.ConcurrentHashMap<String, SessionState>()
@@ -3631,6 +3654,7 @@ class ChunkedTranscriptBridge {
         val state = sessions[sessionId] ?: return
         synchronized(state.writer) {
             state.writer.write(chunk)
+            state.bytesWritten += chunk.toByteArray(Charsets.UTF_8).size
             if (state.previewText.length < 500) {
                 val needed = 500 - state.previewText.length
                 state.previewText += chunk.take(needed)
@@ -3662,30 +3686,88 @@ class ChunkedTranscriptBridge {
     }
 
     /**
-     * Block (up to [timeoutMs]) until the session completes or errors.
-     * Returns the absolute file path and preview text, or throws on error/timeout.
+     * Block until the session completes or errors (no hard timeout; relies on active progress).
+     * Returns the absolute file path and preview text, or throws on error.
+     * Massive conversations (1M+ words) may take minutes to scroll, hydrate and stream.
+     * If interrupted after writing at least 1 chunk, saves a partial transcript with a warning header.
      */
     @Throws(Exception::class)
     fun awaitCompletion(
-        sessionId: String,
-        timeoutMs: Long = 60_000L
+        sessionId: String
     ): Pair<String, String> {
         val state = sessions[sessionId]
             ?: throw IllegalStateException("No session for id=$sessionId")
-        val finished = state.latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        state.latch.await()
         sessions.remove(sessionId)
-        if (!finished) throw java.util.concurrent.TimeoutException("Chunked transfer timed out after ${timeoutMs}ms")
+        
+        // Handle partial save when interrupted after writing at least 1 chunk
         val err = state.error
-        if (err != null) throw RuntimeException("Chunked transfer failed: $err")
+        if (err != null) {
+            if (state.bytesWritten > 0) {
+                runCatching {
+                    synchronized(state.writer) {
+                        state.writer.flush()
+                        state.writer.close()
+                    }
+                }
+                // Prepend warning header to the partial file
+                prependPartialWarning(state.destFile)
+                val partialPreview = state.previewText.take(500)
+                return state.destFile.absolutePath to partialPreview
+            } else {
+                runCatching { 
+                    synchronized(state.writer) { state.writer.close() }
+                }
+                runCatching { state.destFile.delete() }
+                throw RuntimeException("Chunked transfer failed: $err")
+            }
+        }
+        
         return state.destFile.absolutePath to state.previewText.take(500)
     }
+    
+    private fun prependPartialWarning(file: java.io.File) {
+        if (!file.exists() || file.length() == 0L) return
+        val tempFile = java.io.File(file.parentFile, "${file.name}.tmp")
+        try {
+            java.io.BufferedWriter(
+                java.io.OutputStreamWriter(java.io.FileOutputStream(tempFile, false), Charsets.UTF_8),
+                65_536
+            ).use { writer ->
+                writer.write("> **Warning:** Extraction was interrupted before completion; this file contains the partial transcript captured so far.\n\n")
+                java.io.BufferedReader(
+                    java.io.InputStreamReader(java.io.FileInputStream(file), Charsets.UTF_8),
+                    65_536
+                ).use { reader ->
+                    reader.copyTo(writer)
+                }
+            }
+            if (!file.delete() || !tempFile.renameTo(file)) {
+                tempFile.delete()
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
+        }
+    }
 
-    /** Cancel an in-progress session and delete any partially-written file. */
+    /** Cancel an in-progress session. If at least 1 chunk was written, saves partial transcript with warning. */
     fun cancelSession(sessionId: String) {
         val state = sessions.remove(sessionId) ?: return
         state.error = "cancelled"
-        runCatching { synchronized(state.writer) { state.writer.close() } }
-        runCatching { state.destFile.delete() }
+        
+        if (state.bytesWritten > 0) {
+            runCatching {
+                synchronized(state.writer) {
+                    state.writer.flush()
+                    state.writer.close()
+                }
+            }
+            runCatching { prependPartialWarning(state.destFile) }
+        } else {
+            runCatching { synchronized(state.writer) { state.writer.close() } }
+            runCatching { state.destFile.delete() }
+        }
         state.latch.countDown()
     }
 }
