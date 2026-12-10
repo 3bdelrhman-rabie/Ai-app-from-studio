@@ -56,7 +56,7 @@ class HandoffInjectorTest {
         val script = HandoffInjector.buildInjectPromptScript(profile, "Test handoff brief")
         assertTrue(script.contains("HTMLTextAreaElement.prototype"))
         assertTrue(script.contains("execCommand('insertText'"))
-        assertTrue(script.contains("new InputEvent('input'"))
+        assertTrue(script.contains("new InputEvent('beforeinput'"))
         assertTrue(script.contains("new Event('change'"))
         assertTrue(script.contains("new KeyboardEvent('keyup'"))
         assertTrue(script.contains("div.ProseMirror[contenteditable='true']"))

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    
+    <!-- Rich dark-indigo to cyan gradient background -->
+    <path
+        android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr xmlns:aapt="http://schemas.android.com/aapt" name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108"
+                android:startColor="#1A237E"
+                android:centerColor="#283593"
+                android:endColor="#00838F"
+                android:centerX="0.5"
+                android:centerY="0.5"/>
+        </aapt:attr>
+    </path>
+    
+    <!-- Subtle geometric accent overlay for depth -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.03"
+        android:pathData="M54,0 L108,54 L54,108 L0,54 Z"/>
+    
+    <!-- Subtle radial glow at center -->
+    <path
+        android:pathData="M54,54 m-40,0 a40,40 0 1,0 80,0 a40,40 0 1,0 -80,0">
+        <aapt:attr xmlns:aapt="http://schemas.android.com/aapt" name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="54"
+                android:gradientRadius="40"
+                android:startColor="#3300E5FF"
+                android:endColor="#00000000"/>
+        </aapt:attr>
+    </path>
+</vector>

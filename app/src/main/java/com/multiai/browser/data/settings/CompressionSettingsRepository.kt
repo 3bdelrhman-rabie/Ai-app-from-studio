@@ -48,6 +48,29 @@ data class CompressionProviderPreset(
     val modelName: String = ""
 )
 
+data class ApiProfile(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val name: String = "",
+    val enabled: Boolean = true,
+    val providerId: String = "kilo",
+    val providerFormat: LlmProviderFormat = LlmProviderFormat.OPENAI_COMPATIBLE,
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val modelName: String = ""
+) {
+    companion object {
+        fun fromPreset(preset: CompressionProviderPreset): ApiProfile {
+            return ApiProfile(
+                name = preset.label,
+                providerId = preset.id,
+                providerFormat = preset.providerFormat,
+                baseUrl = preset.baseUrl,
+                modelName = preset.modelName
+            )
+        }
+    }
+}
+
 data class CompressionSettings(
     val summarizationMode: SummarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER,
     val summarizerTabId: String = DEFAULT_SUMMARIZER_TAB_ID,
@@ -58,7 +81,8 @@ data class CompressionSettings(
     val chunkSizeChars: Int = DEFAULT_CHUNK_SIZE_CHARS,
     val targetBudgetChars: Int = DEFAULT_TARGET_BUDGET_CHARS,
     val autoContinueSameProvider: Boolean = true,
-    val verbatimTailTurns: Int = DEFAULT_VERBATIM_TAIL_TURNS
+    val verbatimTailTurns: Int = DEFAULT_VERBATIM_TAIL_TURNS,
+    val apiProfiles: List<ApiProfile> = emptyList()
 ) {
     companion object {
         const val DEFAULT_SUMMARIZER_TAB_ID = "deepseek-1"
@@ -71,6 +95,11 @@ data class CompressionSettings(
         const val DEFAULT_VERBATIM_TAIL_TURNS = 6
         const val MIN_VERBATIM_TAIL_TURNS = 2
         const val MAX_VERBATIM_TAIL_TURNS = 12
+        const val MAX_API_PROFILES = 10
+
+        fun presetById(id: String): CompressionProviderPreset? {
+            return PRESETS.firstOrNull { it.id == id }
+        }
 
         val PRESETS = listOf(
             CompressionProviderPreset(
@@ -148,6 +177,7 @@ class CompressionSettingsRepository(appContext: Context) {
             .putInt(KEY_TARGET_BUDGET_CHARS, sanitized.targetBudgetChars)
             .putBoolean(KEY_AUTO_CONTINUE_SAME_PROVIDER, sanitized.autoContinueSameProvider)
             .putInt(KEY_VERBATIM_TAIL_TURNS, sanitized.verbatimTailTurns)
+            .putString(KEY_API_PROFILES, serializeApiProfiles(sanitized.apiProfiles))
             .apply()
 
         _settings.value = sanitized
@@ -187,6 +217,7 @@ class CompressionSettingsRepository(appContext: Context) {
             KEY_VERBATIM_TAIL_TURNS,
             CompressionSettings.DEFAULT_VERBATIM_TAIL_TURNS
         )
+        val apiProfiles = deserializeApiProfiles(prefs.getString(KEY_API_PROFILES, null))
 
         return sanitizeSettings(
             CompressionSettings(
@@ -199,7 +230,8 @@ class CompressionSettingsRepository(appContext: Context) {
                 chunkSizeChars = chunkSize,
                 targetBudgetChars = targetBudgetChars,
                 autoContinueSameProvider = autoContinueSameProvider,
-                verbatimTailTurns = verbatimTailTurns
+                verbatimTailTurns = verbatimTailTurns,
+                apiProfiles = apiProfiles
             )
         )
     }
@@ -243,6 +275,52 @@ class CompressionSettingsRepository(appContext: Context) {
         }
     }
 
+    private fun serializeApiProfiles(profiles: List<ApiProfile>): String {
+        val jsonArray = org.json.JSONArray()
+        profiles.forEach { profile ->
+            val jsonObj = org.json.JSONObject()
+            jsonObj.put("id", profile.id)
+            jsonObj.put("name", profile.name)
+            jsonObj.put("enabled", profile.enabled)
+            jsonObj.put("providerId", profile.providerId)
+            jsonObj.put("providerFormat", profile.providerFormat.name)
+            jsonObj.put("baseUrl", profile.baseUrl)
+            jsonObj.put("apiKey", profile.apiKey)
+            jsonObj.put("modelName", profile.modelName)
+            jsonArray.put(jsonObj)
+        }
+        return jsonArray.toString()
+    }
+
+    private fun deserializeApiProfiles(raw: String?): List<ApiProfile> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val jsonArray = org.json.JSONArray(raw)
+            val profiles = mutableListOf<ApiProfile>()
+            for (i in 0 until jsonArray.length()) {
+                val jsonObj = jsonArray.getJSONObject(i)
+                val formatName = jsonObj.optString("providerFormat", LlmProviderFormat.OPENAI_COMPATIBLE.name)
+                val format = LlmProviderFormat.entries.firstOrNull { it.name == formatName }
+                    ?: LlmProviderFormat.OPENAI_COMPATIBLE
+                profiles.add(
+                    ApiProfile(
+                        id = jsonObj.optString("id", java.util.UUID.randomUUID().toString()),
+                        name = jsonObj.optString("name", ""),
+                        enabled = jsonObj.optBoolean("enabled", true),
+                        providerId = jsonObj.optString("providerId", ""),
+                        providerFormat = format,
+                        baseUrl = jsonObj.optString("baseUrl", ""),
+                        apiKey = jsonObj.optString("apiKey", ""),
+                        modelName = jsonObj.optString("modelName", "")
+                    )
+                )
+            }
+            profiles
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "compression_settings_encrypted"
         private const val KEY_SUMMARIZATION_MODE = "summarization_mode"
@@ -255,5 +333,6 @@ class CompressionSettingsRepository(appContext: Context) {
         private const val KEY_TARGET_BUDGET_CHARS = "target_budget_chars"
         private const val KEY_AUTO_CONTINUE_SAME_PROVIDER = "auto_continue_same_provider"
         private const val KEY_VERBATIM_TAIL_TURNS = "verbatim_tail_turns"
+        private const val KEY_API_PROFILES = "api_profiles"
     }
 }

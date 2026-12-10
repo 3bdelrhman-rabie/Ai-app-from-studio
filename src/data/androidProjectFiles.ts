@@ -66,7 +66,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Unobstructed WebView Scaffold keeping PersistentWebViewHost mounted beneath Settings overlay with shared SnackbarHost, WindowInsets/imePadding keyboard handling, dynamic threshold indicator, Saved Briefs archive, and Target AI Picker.',
+    summary: 'Edge-to-edge Scaffold (contentWindowInsets=Zero) with NestedScrollConnection auto-hiding bottom bar, PersistentWebViewHost at 90%+ height, WindowInsets/imePadding keyboard handling, Settings overlay with shared SnackbarHost, Saved Briefs archive, and Target AI Picker.',
     content: browserScreenKt,
   },
   {
@@ -74,7 +74,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings with 6 Quick Provider Presets (Kilo AI, Gemini Free, Groq, OpenRouter, NVIDIA NIM, Cookie-Safe Web-Tab), Web-Tab AI slot selector, Test Connection probe, Dark Mode for Websites, Auto-Continue (#1 -> #2), Budget (4k-60k), and live scraper_profiles.json editor.',
+    summary: 'Material 3 settings (file-level @OptIn, shapes.large cards, two-line TopAppBar) with API profiles, Test Connection probe, Dark Mode for Websites, Auto-Continue Same Provider, Chunk Size / Target Budget / Verbatim Tail controls, and live scraper_profiles.json editor.',
     content: settingsScreenKt,
   },
   {
@@ -90,7 +90,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserBars.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Status-bar-padded Top Address Bar with 3-dot MoreVert menu (Saved Briefs, Copy URL, External Browser, Extract & Transfer, Quick Summary, Download .md, Cooldown, Close Account Slot), live context badge, and TopicSwitcherBar.',
+    summary: 'Compact 44 dp header bar consolidating address info + 3-dot MoreVert overflow (layout toggle moved to overflow, settings, back/fwd/reload/home), TopicSwitcherBar, TopAiTabSwitcher, and AnimatedVisibility auto-hiding BottomAiNavigationBar with windowInsetsPadding(navigationBars).',
     content: browserBarsKt,
   },
   {
@@ -98,7 +98,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'Theme.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 theme defaulting to darkTheme = true across Android versions with dark status/navigation bars.',
+    summary: 'Material 3 theme with edge-to-edge SideEffect (WindowCompat status/nav bar icon tint), surfaceContainerLow tokens, isSystemInDarkTheme default, and dynamic color on API 31+.',
     content: themeKt,
   },
   {
@@ -106,7 +106,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool keeping busy summarizer WebViews resumed (isBusySummarizing / shouldKeepWebViewActive), plus IntersectionObserver hooks, X-Requested-With suppression, HTTPS upgrade, tracker blocking, fail-closed SSL, Draft Guardian, and RFC 5987 downloads.',
+    summary: '2-slot LRU WebView pool with hardware acceleration, nested scrolling enabled, vertical scrollbar hidden (edge-to-edge), modern mobile Chrome UA via UserAgentSanitizer, plus IntersectionObserver hooks, X-Requested-With suppression, HTTPS upgrade, tracker blocking, fail-closed SSL, Draft Guardian, and RFC 5987 downloads.',
     content: webViewPoolKt,
   },
   {
@@ -146,7 +146,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Two-tier extractor (chatgpt-exporter + deepseek-exporter + SingleFile IntersectionObserver/lazy-resource hook + Turndown v7.2.5): Tier 1 session-API fetch + Tier 2 full-history hydration, Gemini English/Arabic visually-hidden heading stripping, KaTeX, GFM tables, and dynamic fences.',
+    summary: 'Two-tier extractor (chatgpt-exporter + deepseek-exporter + SingleFile IntersectionObserver/lazy-resource hook + Turndown v7.2.5): Tier 1 session-API fetch + Tier 2 boundary-confirmed full-history hydration. Adds ChunkedTranscriptBridge (@JavascriptInterface) for streaming large transcripts in 48 KB chunks to disk, plus buildChunkedDeliveryScript, buildExtractionStoreScript, and buildMetadataScript to avoid Binder 1 MB IPC limit.',
     content: transcriptExtractorKt,
   },
   {
@@ -154,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) with direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, SPA-redirect-safe >100-char + 2.5s stability detection without turn-count gating, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
+    summary: 'Strict real-AI summarization compiler (Web-Tab AI & External API) with direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, SPA-redirect-safe >20-char + 2.5s stability detection with a 15s stale-stream grace and no turn-count gating, attachment/speaker echo stripping, and >6,000-char .md attachment prompt mode.',
     content: compressionServiceKt,
   },
   {
@@ -170,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization using direct assistant-bubble polling with TranscriptExtractor fallback, long-transcript handoff_source_transcript.md Web-Tab attachment via FileProvider, NonCancellable cleanup, deterministic topics, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction using ChunkedTranscriptBridge for large transcripts (streams to filesDir/transcripts/ via @JavascriptInterface, reads metadata via buildMetadataScript). Stores transcriptFilePath+previewText in Room instead of markdownContent. All export and re-inject paths read from disk file. Preserves strict real-AI summarization, SAF exports, and NonCancellable cleanup.',
     content: browserViewModelKt,
   },
   {
@@ -218,7 +218,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'ChatTranscriptEntity.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'Room database entity storing rawTranscriptPath (.md), handoffBriefPath (.txt), chainId, and hopNumber for multi-hop relay tracking.',
+    summary: 'Room database entity storing transcriptFilePath (absolute path to full markdown on disk), previewText (first ≤500 chars), rawTranscriptPath (.md), handoffBriefPath (.txt), chainId, and hopNumber for multi-hop relay tracking. markdownContent removed in v5 migration to avoid SQLite 2 MB CursorWindow limit.',
     content: chatTranscriptEntityKt,
   },
   {
@@ -234,7 +234,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserDatabase.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'Room database (v4) providing ChatTranscriptDao and TopicDao.',
+    summary: 'Room database (v5) providing ChatTranscriptDao and TopicDao. MIGRATION_4_5 adds transcriptFilePath and previewText columns and drops markdownContent.',
     content: browserDatabaseKt,
   },
   {
@@ -378,7 +378,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionServiceTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, turn-count-independent >100-char + 2.5s completion, multi-turn post-prompt aggregation, >6,000-char .md attachment delegation, Test Connection probe, and normalizeConversationChainKey.',
+    summary: 'JUnit 4 tests verifying direct assistant-bubble DOM reader across ChatGPT/Claude/Gemini/DeepSeek, turn-count-independent >20-char + 2.5s completion with stale-stream grace, multi-turn post-prompt aggregation, >6,000-char .md attachment delegation, Test Connection probe, and normalizeConversationChainKey.',
     content: compressionServiceTestKt,
   },
   {

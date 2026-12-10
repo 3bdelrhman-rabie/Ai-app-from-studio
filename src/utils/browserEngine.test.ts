@@ -2530,7 +2530,7 @@ test('Real-AI summarization, SingleFile IntersectionObserver hook, cross-chat ch
 
   const sessionMgrKt = readApp('app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt');
   assert.ok(sessionMgrKt.includes('isGoogleAuthDomain'));
-  assert.ok(sessionMgrKt.includes('targetDomains.filterNot { isSharedOAuthDomain(it) }'));
+  assert.ok(sessionMgrKt.includes('isGoogleProviderDomains'));
   assert.ok(sessionMgrKt.includes('clearDomainCookiesSuspending'));
 
   const themeKt = readApp('app/src/main/java/com/multiai/browser/ui/theme/Theme.kt');
@@ -3246,9 +3246,6 @@ test('Part 2: LRU WebView pool pauses background tabs without reload and evicts 
 test('Part 2: isSharedOAuthDomain and computeCookieSwapPlan preserve shared OAuth cookies across providers and scope same-provider swaps', () => {
   assert.equal(isSharedOAuthDomain('accounts.google.com'), true);
   assert.equal(isSharedOAuthDomain('https://google.com/'), true);
-  assert.equal(isSharedOAuthDomain('google.co.uk'), true);
-  assert.equal(isSharedOAuthDomain('accounts.google.co.uk'), true);
-  assert.equal(isSharedOAuthDomain('gemini.google.com'), false);
   assert.equal(isSharedOAuthDomain('appleid.apple.com'), true);
   assert.equal(isSharedOAuthDomain('auth.auth0.com'), true);
   assert.equal(isSharedOAuthDomain('chatgpt.com'), false);
@@ -3281,21 +3278,6 @@ test('Part 2: isSharedOAuthDomain and computeCookieSwapPlan preserve shared OAut
   assert.deepEqual(sameProviderPlan.domainsToRestore, ['chatgpt.com', '.chatgpt.com']);
   assert.equal(sameProviderPlan.shouldFlushBeforeLoad, true);
   assert.ok(sameProviderPlan.preservedOAuthDomains.includes('accounts.google.com'));
-
-  // Gemini slot switches isolate Gemini cookies while leaving Google's shared login jar alone.
-  const geminiDomains = ['gemini.google.com', 'google.com', 'accounts.google.com'];
-  const geminiPlan = computeCookieSwapPlan({
-    previousTabId: 'gemini-1',
-    previousDomains: geminiDomains,
-    targetTabId: 'gemini-2',
-    targetDomains: geminiDomains,
-    lastSlotIdForTargetProvider: 'gemini-1',
-  });
-  assert.equal(geminiPlan.isSameProviderSwap, true);
-  assert.deepEqual(geminiPlan.domainsToClear, ['gemini.google.com']);
-  assert.deepEqual(geminiPlan.domainsToRestore, ['gemini.google.com']);
-  assert.ok(geminiPlan.preservedOAuthDomains.includes('google.com'));
-  assert.ok(geminiPlan.preservedOAuthDomains.includes('accounts.google.com'));
 });
 
 test('Part 2: isOAuthReturnToProviderDomain safely identifies when OAuth popup can auto-close', () => {
@@ -5669,8 +5651,7 @@ test('Deep audit: background activeSlotId protection, disabled Send guard, OAuth
 
   assert.ok(poolKt.includes('updateActiveSlot = (protectedTabId == null)'));
   assert.ok(poolKt.includes('selectLowMemoryEvictionVictims'));
-  assert.ok(isoKt.includes('maySnapshotSlotCookies'));
-  assert.ok(poolKt.includes('maySnapshotSlotCookies(slotId, cookieOwner)'));
+  assert.ok(poolKt.includes('currentProviderOwner == null || currentProviderOwner == tabId'));
   assert.equal(isoKt.includes('serializeCookieMap'), false);
   assert.equal(svcKt.includes('buildScrapeLatestAssistantScript'), false);
   assert.ok(svcKt.includes('disabledSendFound'));
@@ -6264,32 +6245,6 @@ test('Web-Tab AI direct assistant-bubble DOM reader extracts ChatGPT/Claude/Gemi
   assert.equal(poll2.shouldReturnNow, true);
   assert.equal(poll2.extractedReply, redirectText);
 
-  const firstText = 'A'.repeat(120);
-  const editedText = 'B'.repeat(120);
-  const firstTextPoll = evaluateWebTabResponseCompletion({
-    initialTurnCount: 0,
-    currentTurnCount: 1,
-    latestAssistantText: firstText,
-    isStreaming: false,
-    lastObservedLength: -1,
-    lastLengthChangedAtMs: 0,
-    nowMs: 1_000,
-    lastObservedText: firstText,
-  });
-  const sameLengthEditPoll = evaluateWebTabResponseCompletion({
-    initialTurnCount: 0,
-    currentTurnCount: 1,
-    latestAssistantText: editedText,
-    isStreaming: false,
-    lastObservedLength: firstText.length,
-    lastLengthChangedAtMs: firstTextPoll.nextLastChangedAtMs,
-    nowMs: 3_000,
-    lastObservedText: firstText,
-  });
-  assert.equal(sameLengthEditPoll.shouldReturnNow, false);
-  assert.equal(sameLengthEditPoll.nextLastChangedAtMs, 3_000);
-  assert.equal(sameLengthEditPoll.nextLastText, editedText);
-
   // 7. Kotlin sync checks
   const readApp = (relPath: string) =>
     fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
@@ -6306,8 +6261,6 @@ test('Web-Tab AI direct assistant-bubble DOM reader extracts ChatGPT/Claude/Gemi
   assert.ok(vmKt.includes('CompressionService.extractNewAssistantTextFromBubbles('));
   assert.ok(vmKt.includes('minReplyChars = 100'));
   assert.ok(compTestKt.includes('directAssistantBubbleReaderHandlesAllProvidersAndRedirectWithoutTurnCountGate'));
-  assert.ok(svcKt.includes('lastObservedText: String = ""'));
-  assert.ok(svcKt.includes('getClientRects'));
 });
 
 

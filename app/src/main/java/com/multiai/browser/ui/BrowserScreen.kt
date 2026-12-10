@@ -24,6 +24,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AttachFile
@@ -139,16 +144,28 @@ fun BrowserScreen(
         }
     }
 
+    // Auto-hide bottom bar: show when scrolling up, hide when scrolling down.
+    var bottomBarVisible by rememberSaveable { mutableStateOf(true) }
+    val bottomBarScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -8f) bottomBarVisible = false
+                else if (available.y > 8f) bottomBarVisible = true
+                return Offset.Zero
+            }
+        }
+    }
+    // Always show bar when IME is visible or settings are open.
+    if (isImeVisible || uiState.isSettingsOpen) bottomBarVisible = true
+
     Box(modifier = modifier.fillMaxSize()) {
         Scaffold(
             modifier = Modifier
                 .fillMaxSize()
-                .imePadding(),
-            contentWindowInsets = if (isImeVisible) {
-                WindowInsets(0, 0, 0, 0)
-            } else {
-                WindowInsets.navigationBars
-            },
+                .imePadding()
+                .nestedScroll(bottomBarScrollConnection),
+            // Edge-to-edge: each bar handles its own insets; Scaffold does not add extra padding.
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = {
                 if (!uiState.isSettingsOpen) {
                     SnackbarHost(hostState = snackbarHostState)
@@ -161,13 +178,14 @@ fun BrowserScreen(
                         layoutMode = uiState.layoutMode,
                         isBusy = isBusy,
                         activeTabCooldownLabel = activeCooldownLabel,
+                        isSettingsOpen = uiState.isSettingsOpen,
                         onBack = viewModel::goBackInActiveTab,
                         onForward = viewModel::goForwardInActiveTab,
                         onReloadOrStop = viewModel::reloadOrStopActiveTab,
                         onResetHome = viewModel::resetActiveTabToPresetHome,
                         onToggleDesktopMode = viewModel::toggleDesktopModeActiveTab,
                         onToggleLayoutMode = viewModel::toggleNavigationLayout,
-                        onOpenSettings = viewModel::openSettings,
+                        onToggleSettings = viewModel::toggleSettings,
                         onExtractAndTransfer = viewModel::extractAndTransferActiveTab,
                         onQuickSummary = viewModel::summarizeChatOnlyActiveTab,
                         onDownloadMarkdown = viewModel::downloadActiveTabAsMarkdown,
@@ -215,13 +233,14 @@ fun BrowserScreen(
             }
         },
         bottomBar = {
-            if (!isImeVisible && uiState.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
+            if (!uiState.isSettingsOpen && !isImeVisible && uiState.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
                 BottomAiNavigationBar(
                     tabs = orderedTabs,
                     activeTabId = uiState.activeTabId,
                     nowEpochMs = nowEpochMs,
                     onSelectTab = viewModel::selectTab,
-                    onAddAccountTab = viewModel::openAddAccountDialog
+                    onAddAccountTab = viewModel::openAddAccountDialog,
+                    visible = bottomBarVisible
                 )
             }
         }
@@ -237,9 +256,6 @@ fun BrowserScreen(
                 initializedTabIds = uiState.tabs
                     .filterValues { it.isInitialized }
                     .keys,
-                busySummarizingTabIds = uiState.tabs
-                    .filterValues { it.isBusySummarizing }
-                    .keys,
                 connectionError = activeTab.connectionError,
                 onRetryConnection = viewModel::retryActiveTabConnection,
                 onResetHome = viewModel::resetActiveTabToPresetHome,
@@ -247,7 +263,7 @@ fun BrowserScreen(
             )
 
             val progressStatus = when {
-                uiState.isCompressing -> uiState.compressionStatusMessage
+                uiState.isExtracting || uiState.isCompressing -> uiState.compressionStatusMessage
                 uiState.isInjectingHandoff -> uiState.injectionStatusMessage
                 else -> null
             }
@@ -256,6 +272,7 @@ fun BrowserScreen(
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
+                        .fillMaxWidth()
                         .padding(top = 12.dp, start = 16.dp, end = 16.dp),
                     shape = MaterialTheme.shapes.medium,
                     tonalElevation = 4.dp,
@@ -272,8 +289,13 @@ fun BrowserScreen(
                         )
                         Text(
                             text = progressStatus,
-                            style = MaterialTheme.typography.labelMedium
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2
                         )
+                        TextButton(onClick = viewModel::stopCurrentOperation) {
+                            Text("Stop")
+                        }
                     }
                 }
             }
@@ -336,7 +358,6 @@ fun BrowserScreen(
         if (uiState.isSettingsOpen) {
             SettingsScreen(
                 currentSettings = compressionSettings,
-                availableTabs = orderedTabs,
                 darkModeForWebsites = uiState.darkModeForWebsites,
                 onToggleDarkModeForWebsites = viewModel::setDarkModeForWebsites,
                 scraperProfilesJson = initialScraperJson,
@@ -346,6 +367,7 @@ fun BrowserScreen(
                 onResetDefaults = viewModel::resetCompressionSettings,
                 onNavigateBack = viewModel::closeSettings,
                 onTestConnection = viewModel::testCompressionConnection,
+                onFetchModels = viewModel::fetchSupportedModels,
                 modifier = Modifier.fillMaxSize()
             )
             Box(
@@ -1313,7 +1335,7 @@ private fun SavedBriefsArchiveDialog(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = "${formatter.format(java.util.Date(entry.createdAtEpochMs))} · ${entry.markdownContent.length} chars · ${entry.messageCount} msgs",
+                                        text = "${formatter.format(java.util.Date(entry.createdAtEpochMs))} · ${entry.messageCount} msgs",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

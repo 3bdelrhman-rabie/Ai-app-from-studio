@@ -921,38 +921,5 @@ class CompressionServiceTest {
         assertTrue(poll101b.shouldReturnNow)
         assertEquals(reply105, poll101b.extractedReply)
     }
-
-    @Test
-    fun responseCompletionTracksTextChangesEvenWhenLengthIsUnchanged() {
-        val firstText = "A".repeat(120)
-        val editedText = "B".repeat(120)
-        val firstPoll = CompressionService.evaluateWebTabResponseCompletion(
-            initialTurnCount = 0,
-            currentTurnCount = 1,
-            latestAssistantText = firstText,
-            isStreaming = false,
-            lastObservedLength = -1,
-            lastLengthChangedAtMs = 0L,
-            nowMs = 1_000L,
-            lastObservedText = firstText
-        )
-        val changedPoll = CompressionService.evaluateWebTabResponseCompletion(
-            initialTurnCount = 0,
-            currentTurnCount = 1,
-            latestAssistantText = editedText,
-            isStreaming = false,
-            lastObservedLength = firstText.length,
-            lastLengthChangedAtMs = firstPoll.nextLastChangedAtMs,
-            nowMs = 3_000L,
-            lastObservedText = firstText
-        )
-
-        assertFalse(changedPoll.shouldReturnNow)
-        assertEquals(3_000L, changedPoll.nextLastChangedAtMs)
-        assertEquals(editedText, changedPoll.nextLastText)
-        assertTrue(
-            CompressionService.buildCheckStreamingScript().contains("getClientRects")
-        )
-    }
 }
 

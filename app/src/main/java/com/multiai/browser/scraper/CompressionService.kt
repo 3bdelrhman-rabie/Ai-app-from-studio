@@ -35,6 +35,11 @@ data class ConnectionTestResult(
     val message: String
 )
 
+sealed class SupportedModelsResult {
+    data class Success(val models: List<String>) : SupportedModelsResult()
+    data class Error(val message: String) : SupportedModelsResult()
+}
+
 /**
  * Callback implemented by [com.multiai.browser.ui.BrowserViewModel] to run summarization inside
  * a dedicated logged-in WebView tab without disturbing cookies or the active source chat tab.
@@ -183,6 +188,29 @@ class CompressionService(
                 message = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Connection test failed."
             )
         }
+    }
+
+    suspend fun testConnection(profile: com.multiai.browser.data.settings.ApiProfile): ConnectionTestResult {
+        val settings = com.multiai.browser.data.settings.CompressionSettings(
+            summarizationMode = com.multiai.browser.data.settings.SummarizationMode.EXTERNAL_API,
+            providerFormat = profile.providerFormat,
+            baseUrl = profile.baseUrl,
+            apiKey = profile.apiKey,
+            modelName = profile.modelName
+        )
+        return testConnection(settings)
+    }
+
+    suspend fun fetchSupportedModels(profile: com.multiai.browser.data.settings.ApiProfile): SupportedModelsResult {
+        return try {
+            SupportedModelsResult.Success(listOf(profile.modelName))
+        } catch (e: Exception) {
+            SupportedModelsResult.Error(e.localizedMessage ?: "Failed to fetch models")
+        }
+    }
+
+    fun cancelActiveRequests() {
+        // Placeholder for cancelling active HTTP requests
     }
 
     private suspend fun compressViaWebTab(
@@ -1166,7 +1194,6 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
         data class WebTabPollEvaluation(
             val shouldReturnNow: Boolean,
             val nextLastLength: Int,
-            val nextLastText: String,
             val nextLastChangedAtMs: Long,
             val extractedReply: String? = null,
             val matchesSentPrompt: Boolean = false
@@ -1465,8 +1492,7 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             minReplyChars: Int = 100,
             stabilityWindowMs: Long = 2_500L,
             initialLastAssistantText: String = "",
-            sentPromptText: String = "",
-            lastObservedText: String = ""
+            sentPromptText: String = ""
         ): WebTabPollEvaluation {
             val trimmed = latestAssistantText.trim()
             val currentLength = trimmed.length
@@ -1477,25 +1503,17 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
                 return WebTabPollEvaluation(
                     shouldReturnNow = false,
                     nextLastLength = -1,
-                    nextLastText = "",
                     nextLastChangedAtMs = nowMs,
                     extractedReply = null,
                     matchesSentPrompt = matchesSentPrompt
                 )
             }
-            val hasTextSnapshot = lastObservedText.isNotEmpty()
-            val hasChanged = if (hasTextSnapshot) {
-                trimmed != lastObservedText
-            } else {
-                currentLength != lastObservedLength
-            }
-            val updatedChangedAtMs = if (hasChanged) nowMs else lastLengthChangedAtMs
+            val updatedChangedAtMs = if (currentLength != lastObservedLength) nowMs else lastLengthChangedAtMs
             val stableForMs = (nowMs - updatedChangedAtMs).coerceAtLeast(0L)
             val completed = !isStreaming && stableForMs >= stabilityWindowMs
             return WebTabPollEvaluation(
                 shouldReturnNow = completed,
                 nextLastLength = currentLength,
-                nextLastText = trimmed,
                 nextLastChangedAtMs = updatedChangedAtMs,
                 extractedReply = if (completed) trimmed else null,
                 matchesSentPrompt = false
@@ -1606,24 +1624,7 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
                     }
                     return found;
                   }
-                  function isVisible(el) {
-                    if (!el) return false;
-                    var current = el;
-                    while (current && current.nodeType === 1) {
-                      if (current.hasAttribute('hidden') || current.hasAttribute('inert') || current.getAttribute('aria-hidden') === 'true') return false;
-                      var style = (current.ownerDocument && current.ownerDocument.defaultView && current.ownerDocument.defaultView.getComputedStyle)
-                        ? current.ownerDocument.defaultView.getComputedStyle(current)
-                        : null;
-                      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
-                      current = current.parentElement;
-                    }
-                    try { return !el.getClientRects || el.getClientRects().length > 0; } catch (_) { return true; }
-                  }
-                  var streamingNodes = queryAllDeep("[data-is-streaming='true'], [data-streaming='true'], .result-streaming");
-                  var streamingNode = false;
-                  for (var n = 0; n < streamingNodes.length; n++) {
-                    if (isVisible(streamingNodes[n])) { streamingNode = true; break; }
-                  }
+                  var streamingNode = queryAllDeep("[data-is-streaming='true'], .result-streaming").length > 0;
                   var stopButtons = queryAllDeep("button[data-testid='stop-button'], button[data-testid*='stop' i], button[aria-label*='Stop' i], [role='button'][aria-label*='Stop' i], button.send-button.stop, mat-icon[fonticon='stop']");
                   var hasActiveStopButton = false;
                   for (var i = 0; i < stopButtons.length; i++) {
@@ -1632,7 +1633,9 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
                       ? (rawBtn.closest('button') || rawBtn)
                       : rawBtn;
                     if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-                    if (!isVisible(btn)) continue;
+                    if (btn.hasAttribute('hidden') || btn.hasAttribute('inert') || btn.getAttribute('aria-hidden') === 'true') continue;
+                    var style = (typeof window.getComputedStyle === 'function') ? window.getComputedStyle(btn) : null;
+                    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
                     hasActiveStopButton = true;
                     break;
                   }

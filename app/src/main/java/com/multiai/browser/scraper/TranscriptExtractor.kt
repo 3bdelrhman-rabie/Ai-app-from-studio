@@ -27,7 +27,11 @@ data class ExtractedTranscript(
     val codeBlockCount: Int,
     val markdownContent: String,
     val usedHeuristicFallback: Boolean = false,
-    val extractionTier: String = "dom_hydrated" // "session_api" or "dom_hydrated"
+    val extractionTier: String = "dom_hydrated", // "session_api" or "dom_hydrated"
+    /** Absolute path to the transcript file on disk when chunked streaming was used; blank otherwise. */
+    val transcriptFilePath: String = "",
+    /** First ≤500 chars of the transcript for preview; blank when transcriptFilePath is blank. */
+    val previewText: String = ""
 )
 
 /**
@@ -1963,8 +1967,8 @@ object TranscriptExtractor {
      * (`[data-turn-key]`, `[data-turn-id-container]`), MutationObserver + spinner settling,
      * and <500ms short-chat fast exit.
      */
-    fun buildScrollUpHydrationScript(maxDurationMs: Long = 18_000L): String {
-        val safeMaxMs = maxDurationMs.coerceIn(1_000L, 20_000L)
+    fun buildScrollUpHydrationScript(maxDurationMs: Long = 90_000L): String {
+        val safeMaxMs = maxDurationMs.coerceIn(1_000L, 90_000L)
         return """
             (function() {
               try {
@@ -1988,6 +1992,27 @@ object TranscriptExtractor {
                 function countRenderedTurns() {
                   try { return document.querySelectorAll(TURN_SELECTOR).length; }
                   catch (_) { return 0; }
+                }
+
+                function hasExplicitHistoryStartMarker() {
+                  var selectors = [
+                    '[data-testid*="conversation-start" i]',
+                    '[data-testid*="start-of-conversation" i]',
+                    '[data-testid*="history-start" i]',
+                    '[data-testid*="chat-beginning" i]'
+                  ];
+                  for (var s = 0; s < selectors.length; s++) {
+                    try {
+                      var nodes = document.querySelectorAll(selectors[s]);
+                      for (var i = 0; i < nodes.length; i++) {
+                        var node = nodes[i];
+                        var rect = node.getBoundingClientRect ? node.getBoundingClientRect() : { width: 0, height: 0 };
+                        var style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+                        if (rect.width > 0 && rect.height > 0 && (!style || (style.display !== 'none' && style.visibility !== 'hidden'))) return true;
+                      }
+                    } catch (_) {}
+                  }
+                  return false;
                 }
 
                 function promoteLazyResources() {
@@ -2093,10 +2118,16 @@ object TranscriptExtractor {
                 var distanceFromTop = position ? position.get() : (window.scrollY || 0);
                 var renderedTurns = countRenderedTurns();
                 var spinnerVisible = hasVisibleSpinner();
-                if (!scroller || !position || (scroller.scrollHeight - scroller.clientHeight) <= 40 || (window.scrollY <= 5 && distanceFromTop <= 5 && renderedTurns < 6 && !spinnerVisible)) {
+                var hasScrollableRange = Boolean(scroller && position && (scroller.scrollHeight - scroller.clientHeight) > 40);
+                var canConfirmStaticShortChat = renderedTurns < 6 || hasExplicitHistoryStartMarker();
+                if (!hasScrollableRange && !spinnerVisible && canConfirmStaticShortChat && distanceFromTop <= 5) {
                   promoteLazyResources();
-                  window.__multiAiHydrationState = { done: true, fastExit: true, iteration: 0, iterations: 0, turns: renderedTurns };
+                  window.__multiAiHydrationState = { done: true, fastExit: true, historyBoundaryReached: true, virtualizedSweepComplete: true, completionReason: 'no_scrollable_history', iteration: 0, iterations: 0, turns: renderedTurns };
                   return JSON.stringify({ started: true, immediate: true, fastExit: true });
+                }
+                if (!hasScrollableRange) {
+                  window.__multiAiHydrationState = { done: true, fastExit: false, historyBoundaryReached: false, virtualizedSweepComplete: false, completionReason: 'scroll_container_missing_for_long_history', iteration: 0, iterations: 0, turns: renderedTurns };
+                  return JSON.stringify({ started: false, immediate: true, reason: 'scroll_container_missing_for_long_history' });
                 }
 
                 var origOverflowAnchor = scroller.style ? scroller.style.overflowAnchor : '';
@@ -2135,8 +2166,13 @@ object TranscriptExtractor {
                   done: false,
                   startedAt: Date.now(),
                   iteration: 0,
-                  maxIterations: 25,
+                  maxIterations: 200,
                   consecutiveStableCycles: 0,
+                  topStableCycles: 0,
+                  topSettleStartedAt: null,
+                  historyBoundaryReached: false,
+                  virtualizedSweepComplete: false,
+                  completionReason: 'hydrating',
                   prevTurnCount: countRenderedTurns(),
                   prevScrollHeight: scroller.scrollHeight || 0,
                   lastMutationAt: Date.now(),
@@ -2154,7 +2190,7 @@ object TranscriptExtractor {
                   } catch (_) {}
                 }
 
-                function finishHydration() {
+                function finishHydration(reachedHistoryBoundary, reason) {
                   promoteLazyResources();
                   if (typeof window.__multiAiTriggerAllIntersections === 'function') {
                     window.__multiAiTriggerAllIntersections();
@@ -2167,6 +2203,10 @@ object TranscriptExtractor {
                     capturedOrder.sort(function(a, b) { return a.top - b.top; });
                     window.__multiAiHydratedTurnSnapshots = capturedOrder.map(function(entry) { return entry.node; });
                   }
+                  state.historyBoundaryReached = Boolean(reachedHistoryBoundary);
+                  state.completionReason = reason || (reachedHistoryBoundary ? 'top_stable' : 'limit_without_boundary');
+                  state.capturedTurnCount = capturedOrder.length;
+                  state.virtualizedSweepComplete = !isVirtualizedThread || reason === 'top_boundary_and_virtualized_sweep';
                   try {
                     if (scroller.style) scroller.style.overflowAnchor = origOverflowAnchor || '';
                     if (position.reversed) {
@@ -2178,22 +2218,29 @@ object TranscriptExtractor {
                       scroller.scrollTop = scroller.scrollHeight;
                     }
                   } catch (_) {}
-                  state.done = true;
+                  // Allow 400ms for final DOM hydration at top before extraction runs
+                  state.timer = setTimeout(function() {
+                    state.done = true;
+                  }, 400);
                 }
 
                 function sweepDownVirtualized() {
                   if (!isVirtualizedThread) {
-                    finishHydration();
+                    finishHydration(true, 'top_boundary_stable');
                     return;
                   }
                   var sweepSteps = 0;
-                  position.set(0);
+                  var sweepStartedAt = Date.now();
                   function stepDown() {
                     captureVisibleVirtualizedTurns();
                     var elapsed = Date.now() - state.startedAt;
                     var prevTop = position.get();
-                    if (elapsed >= $safeMaxMs || prevTop >= position.max() - 2 || sweepSteps >= 30) {
-                      finishHydration();
+                    if (prevTop >= position.max() - 2) {
+                      finishHydration(true, 'top_boundary_and_virtualized_sweep');
+                      return;
+                    }
+                    if (sweepSteps >= 240 || Date.now() - sweepStartedAt >= 60_000) {
+                      finishHydration(false, 'virtualized_sweep_limit');
                       return;
                     }
                     sweepSteps += 1;
@@ -2230,7 +2277,7 @@ object TranscriptExtractor {
                 function runCycle() {
                   var elapsed = Date.now() - state.startedAt;
                   if (elapsed >= $safeMaxMs || state.iteration >= state.maxIterations) {
-                    sweepDownVirtualized();
+                    finishHydration(false, 'hydration_limit_without_history_boundary');
                     return;
                   }
                   var shouldBounce = state.iteration > 0 && state.consecutiveStableCycles > 0 && hasVisibleSpinner();
@@ -2244,7 +2291,7 @@ object TranscriptExtractor {
                   function checkSettle() {
                     var totalElapsed = Date.now() - state.startedAt;
                     if (totalElapsed >= $safeMaxMs) {
-                      sweepDownVirtualized();
+                      finishHydration(false, 'hydration_limit_without_history_boundary');
                       return;
                     }
                     var waitedMs = Date.now() - waitStart;
@@ -2260,12 +2307,36 @@ object TranscriptExtractor {
                     var grew = curTurnCount > state.prevTurnCount || curHeight > state.prevScrollHeight + 16;
                     if (grew) {
                       state.consecutiveStableCycles = 0;
+                      state.topStableCycles = 0;
+                      state.topSettleStartedAt = null;
                       state.prevTurnCount = curTurnCount;
                       state.prevScrollHeight = curHeight;
+                      var adaptiveBudgetExtendThreshold = Math.max(state.maxIterations * 0.75, 150);
+                      if (state.iteration >= adaptiveBudgetExtendThreshold && state.maxIterations < 400) {
+                        state.maxIterations = Math.min(400, state.maxIterations + 50);
+                      }
                     } else {
                       state.consecutiveStableCycles += 1;
                     }
-                    if (state.consecutiveStableCycles >= 3 || state.iteration >= state.maxIterations) {
+                    var atHistoryTop = position.get() <= 2;
+                    if (atHistoryTop && !spinnerActive && !recentMutation && !grew) {
+                      if (state.topSettleStartedAt === null) {
+                        state.topSettleStartedAt = Date.now();
+                      }
+                      var settledAtTopFor = Date.now() - state.topSettleStartedAt;
+                      if (settledAtTopFor >= 2500) {
+                        state.historyBoundaryReached = true;
+                        sweepDownVirtualized();
+                        return;
+                      }
+                      state.topStableCycles += 1;
+                    } else {
+                      state.topStableCycles = 0;
+                      state.topSettleStartedAt = null;
+                    }
+                    var explicitStart = atHistoryTop && !spinnerActive && !recentMutation && hasExplicitHistoryStartMarker();
+                    if (explicitStart || state.topStableCycles >= 8) {
+                      state.historyBoundaryReached = true;
                       sweepDownVirtualized();
                       return;
                     }
@@ -2290,11 +2361,35 @@ object TranscriptExtractor {
               var s = window.__multiAiHydrationState;
               return JSON.stringify({
                 done: Boolean(!s || s.done),
+                historyBoundaryReached: Boolean(s && s.historyBoundaryReached),
+                virtualizedSweepComplete: Boolean(s && s.virtualizedSweepComplete),
+                completionReason: s ? (s.completionReason || '') : 'missing_state',
+                capturedTurnCount: s ? (s.capturedTurnCount || 0) : 0,
                 iterations: s ? (s.iteration || 0) : 0
               });
             })();
         """.trimIndent()
     }
+
+    fun buildCancelHydrationScript(): String = """
+        (function() {
+          var state = window.__multiAiHydrationState;
+          if (!state) return JSON.stringify({ cancelled: false });
+          if (state.timer) {
+            try { clearTimeout(state.timer); } catch (_) {}
+            state.timer = null;
+          }
+          if (state.observer) {
+            try { state.observer.disconnect(); } catch (_) {}
+            state.observer = null;
+          }
+          state.done = true;
+          state.completionReason = 'cancelled_by_user';
+          state.historyBoundaryReached = false;
+          state.virtualizedSweepComplete = false;
+          return JSON.stringify({ cancelled: true });
+        })();
+    """.trimIndent()
 
     fun buildExtractionScript(profile: ScraperProfile): String {
         val configJson = JSONObject().apply {
@@ -2387,7 +2482,7 @@ object TranscriptExtractor {
                     return true;
                   }
                   if (normalized.length <= 120 && (
-                    /^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|assistant|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(normalized) ||
+                    /^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|duck\.ai said|duck said|assistant|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(normalized) ||
                     /^thought\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)\.?$/i.test(normalized) ||
                     /^found\s+\d+\s+web\s+pages?\.?$/i.test(normalized)
                   )) {
@@ -2778,7 +2873,7 @@ object TranscriptExtractor {
                       }
                       var headingBody = textBuffer.join('')
                         .replace(/[ \r\n\t]+/g, ' ')
-                        .replace(/^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said)\s*:?\s*/i, '')
+                        .replace(/^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|duck\.ai said|duck said)\s*:?\s*/i, '')
                         .trim();
                       textBuffer = hSaved;
                       if (!headingBody || isBoilerplateString(headingBody)) {
@@ -2965,7 +3060,7 @@ object TranscriptExtractor {
                   )) {
                     if (!hasExplicitRole || raw.length <= 200) return true;
                   }
-                  if (!hasExplicitRole && raw.length <= 120 && /^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(raw)) {
+                  if (!hasExplicitRole && raw.length <= 120 && /^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|duck\.ai said|duck said|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(raw)) {
                     return true;
                   }
                   return false;
@@ -3287,7 +3382,10 @@ object TranscriptExtractor {
         providerLabel: String,
         fallbackUrl: String,
         fallbackTitle: String,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        overrideTranscriptFilePath: String? = null,
+        overridePreviewText: String? = null,
+        reachedHistoryBoundary: Boolean = true
     ): ExtractedTranscript {
         val unwrappedJson = unwrapJsString(rawEvalResult)
         val root = if (unwrappedJson.isNotBlank()) JSONObject(unwrappedJson) else JSONObject()
@@ -3297,7 +3395,7 @@ object TranscriptExtractor {
         val extractionTier = root.optString("extractionTier", "dom_hydrated").ifBlank { "dom_hydrated" }
 
         val messagesJson = root.optJSONArray("messages") ?: JSONArray()
-        var codeBlockCount = 0
+        var codeBlockCount = root.optInt("codeBlockCount", 0)
         val messages = buildList {
             for (i in 0 until messagesJson.length()) {
                 val msgObj = messagesJson.optJSONObject(i) ?: continue
@@ -3326,7 +3424,8 @@ object TranscriptExtractor {
             sourceUrl = sourceUrl,
             pageTitle = pageTitle,
             messages = messages,
-            timestampMs = timestampMs
+            timestampMs = timestampMs,
+            reachedHistoryBoundary = reachedHistoryBoundary
         )
 
         return ExtractedTranscript(
@@ -3338,7 +3437,9 @@ object TranscriptExtractor {
             codeBlockCount = codeBlockCount,
             markdownContent = markdown,
             usedHeuristicFallback = usedHeuristicFallback,
-            extractionTier = extractionTier
+            extractionTier = extractionTier,
+            transcriptFilePath = overrideTranscriptFilePath.orEmpty(),
+            previewText = overridePreviewText.orEmpty()
         )
     }
 
@@ -3347,7 +3448,8 @@ object TranscriptExtractor {
         sourceUrl: String,
         pageTitle: String,
         messages: List<ExtractedMessage>,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        reachedHistoryBoundary: Boolean = true
     ): String {
         val formattedTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME
             .withZone(ZoneId.systemDefault())
@@ -3356,6 +3458,10 @@ object TranscriptExtractor {
         return buildString {
             appendLine("# $pageTitle")
             appendLine()
+            if (!reachedHistoryBoundary) {
+                appendLine("> **Note:** Reached maximum scroll hydration safety limit; oldest turns may be omitted from this export.")
+                appendLine()
+            }
             appendLine("- **Provider**: $providerLabel")
             appendLine("- **Source URL**: $sourceUrl")
             appendLine("- **Extracted**: $formattedTime")
@@ -3404,5 +3510,279 @@ object TranscriptExtractor {
         } else {
             trimmed
         }
+    }
+
+    /**
+     * Returns a lightweight JS script that reads window.__multiAiLastExtractedMarkdown
+     * (populated by buildExtractionStoreScript) and returns a compact JSON object
+     * containing only page metadata — no messages array, no markdown content.
+     * Safe to return over evaluateJavascript for any conversation size.
+     */
+    fun buildMetadataScript(): String = """
+(function() {
+  try {
+    var md = window.__multiAiLastExtractedMarkdown || '';
+    var meta = window.__multiAiLastExtractedMeta || {};
+    return JSON.stringify({
+      title: meta.title || document.title || '',
+      url: window.location.href || '',
+      messageCount: meta.messageCount || 0,
+      codeBlockCount: meta.codeBlockCount || 0,
+      usedHeuristicFallback: meta.usedHeuristicFallback || false,
+      extractionTier: meta.extractionTier || 'dom_hydrated',
+      markdownByteLength: (new TextEncoder().encode(md)).length
+    });
+  } catch(e) {
+    return JSON.stringify({ title: document.title || '', url: window.location.href || '', messageCount: 0, codeBlockCount: 0 });
+  }
+})();
+    """.trimIndent()
+
+    /**
+     * Returns a JS script that reads the already-extracted markdown from
+     * window.__multiAiLastExtractedMarkdown (set by buildExtractionScript) and
+     * sends it in CHUNK_SIZE byte chunks to the Android bridge via
+     * ChunkedTranscriptBridge.onChunk(sessionId, index, total, chunk).
+     * The bridge is registered as "ChunkedTranscriptBridge" on the WebView.
+     *
+     * Call this after a successful buildExtractionScript run, with the same sessionId
+     * that was passed to ChunkedTranscriptBridge.startSession().
+     */
+    fun buildChunkedDeliveryScript(sessionId: String, chunkSize: Int = 49_152): String {
+        // 49 152 bytes ≈ 48 KB — well under the 1 MB Binder limit per call
+        val escapedSession = sessionId.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """
+(function() {
+  try {
+    var md = window.__multiAiLastExtractedMarkdown;
+    if (!md || typeof md !== 'string') {
+      ChunkedTranscriptBridge.onError("${escapedSession}", "no_markdown");
+      return;
+    }
+    var encoder = new TextEncoder();
+    var bytes = encoder.encode(md);
+    var total = Math.ceil(bytes.length / $chunkSize) || 1;
+    for (var i = 0; i < total; i++) {
+      var slice = bytes.slice(i * $chunkSize, (i + 1) * $chunkSize);
+      var chunk = new TextDecoder('utf-8').decode(slice);
+      ChunkedTranscriptBridge.onChunk("${escapedSession}", i, total, chunk);
+    }
+    ChunkedTranscriptBridge.onComplete("${escapedSession}", total);
+  } catch(e) {
+    ChunkedTranscriptBridge.onError("${escapedSession}", e.message || "unknown");
+  }
+})();
+        """.trimIndent()
+    }
+
+    /**
+     * Returns a JS snippet that stores the markdown string produced by
+     * buildExtractionScript into window.__multiAiLastExtractedMarkdown so that
+     * buildChunkedDeliveryScript can read it without returning it over the
+     * evaluateJavascript Binder bridge.  Also stores compact metadata in
+     * window.__multiAiLastExtractedMeta for buildMetadataScript().
+     *
+     * Inject this INSTEAD of collecting the return value of buildExtractionScript
+     * when dealing with conversations that may exceed ~500 KB.
+     */
+    fun buildExtractionStoreScript(profile: ScraperProfile): String {
+        val inner = buildExtractionScript(profile)
+        return """
+(function() {
+  var resultJson = (function() { $inner })();
+  try {
+    var parsed = (typeof resultJson === 'string') ? JSON.parse(resultJson) : resultJson;
+    if (parsed) {
+      var msgCount = (parsed.messages || []).length;
+      var markdown = parsed.markdownContent || '';
+      // Fail early when extraction returns 0 turns instead of storing empty markdown
+      if (msgCount === 0 || markdown.trim().length === 0) {
+        return JSON.stringify({ 
+          stored: false, 
+          error: 'extraction_returned_zero_messages',
+          messageCount: msgCount
+        });
+      }
+      window.__multiAiLastExtractedMarkdown = markdown;
+      window.__multiAiLastExtractedMeta = {
+        title: parsed.title || document.title || '',
+        url: parsed.url || window.location.href || '',
+        messageCount: msgCount,
+        codeBlockCount: parsed.codeBlockCount || 0,
+        usedHeuristicFallback: parsed.usedHeuristicFallback || false,
+        extractionTier: parsed.extractionTier || 'dom_hydrated'
+      };
+      delete parsed.markdownContent;
+      delete parsed.messages;
+    }
+  } catch(e) {
+    return JSON.stringify({ stored: false, error: e.message || 'unknown' });
+  }
+  return JSON.stringify({ stored: true });
+})();
+        """.trimIndent()
+    }
+}
+
+/**
+ * @JavascriptInterface bridge that receives large transcript content in small
+ * chunks directly from the page, writing each chunk immediately to a disk file.
+ * This avoids the Android Binder 1 MB IPC limit and the SQLite 2 MB CursorWindow
+ * limit that crash on 1M+ word conversations.
+ *
+ * Usage:
+ *   1. Call startSession(sessionId, destPath) on the main thread before injection.
+ *   2. Register this instance on the WebView as "ChunkedTranscriptBridge".
+ *   3. Inject buildChunkedDeliveryScript(sessionId) after extraction completes.
+ *   4. Await the result via awaitCompletion(sessionId).
+ */
+class ChunkedTranscriptBridge {
+
+    private data class SessionState(
+        val destFile: java.io.File,
+        val writer: java.io.BufferedWriter,
+        val latch: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1),
+        @Volatile var totalChunks: Int = -1,
+        @Volatile var receivedChunks: Int = 0,
+        @Volatile var error: String? = null,
+        @Volatile var previewText: String = "",
+        @Volatile var bytesWritten: Long = 0
+    )
+
+    private val sessions = java.util.concurrent.ConcurrentHashMap<String, SessionState>()
+
+    /**
+     * Prepare a session before the JS bridge calls arrive.
+     * [destPath] must be an absolute path inside filesDir/transcripts/.
+     */
+    fun startSession(sessionId: String, destPath: String) {
+        val file = java.io.File(destPath).also { it.parentFile?.mkdirs() }
+        val writer = java.io.BufferedWriter(
+            java.io.OutputStreamWriter(java.io.FileOutputStream(file, false), Charsets.UTF_8),
+            65_536
+        )
+        sessions[sessionId] = SessionState(destFile = file, writer = writer)
+    }
+
+    @android.webkit.JavascriptInterface
+    fun onChunk(sessionId: String, index: Int, total: Int, chunk: String) {
+        val state = sessions[sessionId] ?: return
+        synchronized(state.writer) {
+            state.writer.write(chunk)
+            state.bytesWritten += chunk.toByteArray(Charsets.UTF_8).size
+            if (state.previewText.length < 500) {
+                val needed = 500 - state.previewText.length
+                state.previewText += chunk.take(needed)
+            }
+        }
+        state.totalChunks = total
+        state.receivedChunks++
+    }
+
+    @android.webkit.JavascriptInterface
+    fun onComplete(sessionId: String, total: Int) {
+        val state = sessions[sessionId] ?: return
+        synchronized(state.writer) {
+            state.writer.flush()
+            state.writer.close()
+        }
+        state.totalChunks = total
+        state.latch.countDown()
+    }
+
+    @android.webkit.JavascriptInterface
+    fun onError(sessionId: String, message: String) {
+        val state = sessions[sessionId] ?: return
+        state.error = message
+        runCatching {
+            synchronized(state.writer) { state.writer.close() }
+        }
+        state.latch.countDown()
+    }
+
+    /**
+     * Block until the session completes or errors (no hard timeout; relies on active progress).
+     * Returns the absolute file path and preview text, or throws on error.
+     * Massive conversations (1M+ words) may take minutes to scroll, hydrate and stream.
+     * If interrupted after writing at least 1 chunk, saves a partial transcript with a warning header.
+     */
+    @Throws(Exception::class)
+    fun awaitCompletion(
+        sessionId: String
+    ): Pair<String, String> {
+        val state = sessions[sessionId]
+            ?: throw IllegalStateException("No session for id=$sessionId")
+        state.latch.await()
+        sessions.remove(sessionId)
+        
+        // Handle partial save when interrupted after writing at least 1 chunk
+        val err = state.error
+        if (err != null) {
+            if (state.bytesWritten > 0) {
+                runCatching {
+                    synchronized(state.writer) {
+                        state.writer.flush()
+                        state.writer.close()
+                    }
+                }
+                // Prepend warning header to the partial file
+                prependPartialWarning(state.destFile)
+                val partialPreview = state.previewText.take(500)
+                return state.destFile.absolutePath to partialPreview
+            } else {
+                runCatching { 
+                    synchronized(state.writer) { state.writer.close() }
+                }
+                runCatching { state.destFile.delete() }
+                throw RuntimeException("Chunked transfer failed: $err")
+            }
+        }
+        
+        return state.destFile.absolutePath to state.previewText.take(500)
+    }
+    
+    private fun prependPartialWarning(file: java.io.File) {
+        if (!file.exists() || file.length() == 0L) return
+        val tempFile = java.io.File(file.parentFile, "${file.name}.tmp")
+        try {
+            java.io.BufferedWriter(
+                java.io.OutputStreamWriter(java.io.FileOutputStream(tempFile, false), Charsets.UTF_8),
+                65_536
+            ).use { writer ->
+                writer.write("> **Warning:** Extraction was interrupted before completion; this file contains the partial transcript captured so far.\n\n")
+                java.io.BufferedReader(
+                    java.io.InputStreamReader(java.io.FileInputStream(file), Charsets.UTF_8),
+                    65_536
+                ).use { reader ->
+                    reader.copyTo(writer)
+                }
+            }
+            if (!file.delete() || !tempFile.renameTo(file)) {
+                tempFile.delete()
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
+        }
+    }
+
+    /** Cancel an in-progress session. If at least 1 chunk was written, saves partial transcript with warning. */
+    fun cancelSession(sessionId: String) {
+        val state = sessions.remove(sessionId) ?: return
+        state.error = "cancelled"
+        
+        if (state.bytesWritten > 0) {
+            runCatching {
+                synchronized(state.writer) {
+                    state.writer.flush()
+                    state.writer.close()
+                }
+            }
+            runCatching { prependPartialWarning(state.destFile) }
+        } else {
+            runCatching { synchronized(state.writer) { state.writer.close() } }
+            runCatching { state.destFile.delete() }
+        }
+        state.latch.countDown()
     }
 }

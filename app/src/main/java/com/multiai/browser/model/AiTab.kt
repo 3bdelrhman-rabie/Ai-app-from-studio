@@ -42,6 +42,14 @@ enum class AiPreset(
         freshChatUrl = "https://chat.deepseek.com/",
         accentColor = Color(0xFF4F46E5),
         isStrictQuota = false
+    ),
+    DUCKAI(
+        id = "duckai",
+        label = "Duck.ai",
+        homeUrl = "https://duck.ai",
+        freshChatUrl = "https://duck.ai/",
+        accentColor = Color(0xFFDE5833),
+        isStrictQuota = false
     )
 }
 

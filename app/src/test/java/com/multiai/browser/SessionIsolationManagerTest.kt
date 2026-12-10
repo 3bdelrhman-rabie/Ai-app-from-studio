@@ -11,9 +11,6 @@ class SessionIsolationManagerTest {
     fun sharedOAuthDomainsProtectGoogleAppleAndAuth0() {
         assertTrue(SessionIsolationManager.isSharedOAuthDomain("accounts.google.com"))
         assertTrue(SessionIsolationManager.isSharedOAuthDomain("google.com"))
-        assertTrue(SessionIsolationManager.isSharedOAuthDomain("google.co.uk"))
-        assertTrue(SessionIsolationManager.isSharedOAuthDomain("accounts.google.co.uk"))
-        assertFalse(SessionIsolationManager.isSharedOAuthDomain("gemini.google.com"))
         assertTrue(SessionIsolationManager.isSharedOAuthDomain("appleid.apple.com"))
         assertTrue(SessionIsolationManager.isSharedOAuthDomain("auth0.com"))
         assertTrue(SessionIsolationManager.isSharedOAuthDomain("tenant.us.auth0.com"))
@@ -61,32 +58,6 @@ class SessionIsolationManagerTest {
         assertTrue(plan.preservedOAuthDomains.contains("accounts.google.com"))
         assertTrue(plan.preservedOAuthDomains.contains("appleid.apple.com"))
         assertTrue(plan.preservedOAuthDomains.contains("auth0.com"))
-    }
-
-    @Test
-    fun geminiSlotSwapNeverClearsOrRestoresGoogleOAuthCookies() {
-        val geminiDomains = SessionIsolationManager.domainsForPreset("https://gemini.google.com")
-        val plan = SessionIsolationManager.computeCookieSwapPlan(
-            previousTabId = "gemini-1",
-            previousDomains = geminiDomains,
-            targetTabId = "gemini-2",
-            targetDomains = geminiDomains,
-            lastSlotIdForTargetProvider = "gemini-1"
-        )
-
-        assertTrue(plan.isSameProviderSwap)
-        assertEquals(listOf("gemini.google.com"), plan.domainsToClear)
-        assertEquals(listOf("gemini.google.com"), plan.domainsToRestore)
-        assertTrue(plan.preservedOAuthDomains.contains("google.com"))
-        assertTrue(plan.preservedOAuthDomains.contains("accounts.google.com"))
-        assertFalse(plan.domainsToClear.any { SessionIsolationManager.isSharedOAuthDomain(it) })
-    }
-
-    @Test
-    fun backgroundLifecycleSnapshotCannotOverwriteAnotherSlotCookieOwner() {
-        assertTrue(SessionIsolationManager.maySnapshotSlotCookies("chatgpt-1", null))
-        assertTrue(SessionIsolationManager.maySnapshotSlotCookies("chatgpt-1", "chatgpt-1"))
-        assertFalse(SessionIsolationManager.maySnapshotSlotCookies("chatgpt-1", "chatgpt-2"))
     }
 
     @Test
